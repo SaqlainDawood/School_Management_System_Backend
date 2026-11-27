@@ -158,11 +158,16 @@ export const createTeacher = async (req, res) => {
     const teacher = await Teacher.create(teacherData);
     console.log('✅ Teacher created:', teacher._id);
 
-    // Send welcome email (non-critical)
+    // Send welcome email — log result so we can see failures
+    let emailSent = false;
+    let emailErrorMsg = null;
     try {
       await sendWelcomeEmail(user, password);
+      emailSent = true;
+      console.log('✅ Welcome email sent to teacher:', user.email);
     } catch (emailError) {
-      console.warn('Email sending failed (non-critical):', emailError.message);
+      console.error('❌ Welcome email failed for teacher:', emailError.message);
+      emailErrorMsg = emailError.message;
     }
 
     res.status(201).json({
@@ -170,6 +175,8 @@ export const createTeacher = async (req, res) => {
       message: 'Teacher created successfully',
       teacher,
       temporaryPassword: password,
+      emailSent,
+      emailError: emailSent ? undefined : emailErrorMsg,
     });
   } catch (error) {
     console.error('❌ Create teacher error:', error);

@@ -1,209 +1,557 @@
-import nodemailer from 'nodemailer';
+// ============================================
+// EMAIL SERVICE — BREVO HTTP API
+// ============================================
 
-const createTransporter = () => {
-  return nodemailer.createTransport({
-    host: process.env.BREVO_SMTP_HOST || 'smtp-relay.brevo.com',
-    port: parseInt(process.env.BREVO_SMTP_PORT) || 587,
-    secure: process.env.BREVO_SMTP_PORT === '465',
-    auth: {
-      user: process.env.BREVO_SMTP_USER,
-      pass: process.env.BREVO_SMTP_PASS,
-    },
-    tls: {
-      rejectUnauthorized: false,
-    },
-  });
+// ============================================
+// HTML ESCAPE HELPER
+// ============================================
+
+const escapeHtml = (value = '') => {
+    return String(value).replace(/[&<>"']/g, (char) => {
+        const entities = {
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;',
+        };
+
+        return entities[char];
+    });
 };
 
-let transporter = null;
-
-const getTransporter = () => {
-  if (!transporter) {
-    transporter = createTransporter();
-  }
-  return transporter;
-};
+// ============================================
+// SEND EMAIL (via Brevo HTTP API)
+// ============================================
 
 export const sendEmail = async (options) => {
-  try {
-    const transporter = getTransporter();
-    await transporter.verify();
+    if (!options?.to) {
+        throw new Error('Recipient email address is required');
+    }
 
-    const mailOptions = {
-      from: `"${process.env.BREVO_FROM_NAME || 'School Management System'}" <${process.env.BREVO_FROM_EMAIL || 'noreply@schoolmanagement.com'}>`,
-      to: options.to,
-      subject: options.subject,
-      html: options.html,
-      text: options.text || options.html.replace(/<[^>]*>/g, ''),
+    if (!options?.subject) {
+        throw new Error('Email subject is required');
+    }
+
+    if (!options?.html && !options?.text) {
+        throw new Error('Email HTML or text content is required');
+    }
+
+    const apiKey = process.env.BREVO_API_KEY;
+
+    if (!apiKey) {
+        throw new Error('BREVO_API_KEY is missing in environment variables');
+    }
+
+    const fromEmail = process.env.BREVO_FROM_EMAIL;
+    const fromName =
+        process.env.BREVO_FROM_NAME || 'School Management System';
+
+    if (!fromEmail) {
+        throw new Error('BREVO_FROM_EMAIL is missing in environment variables');
+    }
+
+    const payload = {
+        sender: { name: fromName, email: fromEmail },
+        to: [{ email: options.to }],
+        subject: options.subject,
+        htmlContent: options.html,
+        textContent:
+            options.text ||
+            (options.html ? options.html.replace(/<[^>]*>/g, ' ') : ''),
     };
 
-    if (options.cc) mailOptions.cc = options.cc;
-    if (options.bcc) mailOptions.bcc = options.bcc;
-    if (options.attachments) mailOptions.attachments = options.attachments;
+    if (options.cc) {
+        payload.cc = [{ email: options.cc }];
+    }
 
-    const info = await transporter.sendMail(mailOptions);
-    return info;
-  } catch (error) {
-    console.error('Email sending failed:', error.message);
-    return null;
-  }
+    if (options.bcc) {
+        payload.bcc = [{ email: options.bcc }];
+    }
+
+    let response;
+
+    try {
+        response = await fetch('https://api.brevo.com/v3/smtp/email', {
+            method: 'POST',
+            headers: {
+                'api-key': apiKey,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+            },
+            body: JSON.stringify(payload),
+        });
+    } catch (networkError) {
+        console.error('❌ Brevo network error:', networkError.message);
+        throw new Error(`Brevo network error: ${networkError.message}`);
+    }
+
+    if (!response.ok) {
+        const errorBody = await response.text();
+        console.error('❌ Brevo API error:', response.status, errorBody);
+        throw new Error(
+            `Brevo API error (${response.status}): ${errorBody}`
+        );
+    }
+
+    const result = await response.json();
+
+    console.log('✅ Email accepted by Brevo:', result.messageId);
+
+    return result;
 };
+
+// ============================================
+// VERIFY BREVO CONNECTION (optional health-check)
+// ============================================
+
+export const verifyEmailConnection = async () => {
+    const apiKey = process.env.BREVO_API_KEY;
+
+    if (!apiKey) {
+        throw new Error('BREVO_API_KEY is missing in environment variables');
+    }
+
+    const res = await fetch('https://api.brevo.com/v3/account', {
+        headers: {
+            'api-key': apiKey,
+            Accept: 'application/json',
+        },
+    });
+
+    if (!res.ok) {
+        const body = await res.text();
+        throw new Error(
+            `Brevo account check failed (${res.status}): ${body}`
+        );
+    }
+
+    console.log('✅ Brevo API connection verified');
+
+    return true;
+};
+
+// ============================================
+// WELCOME EMAIL
+// ============================================
 
 export const sendWelcomeEmail = async (user, password = null) => {
-  try {
+    if (!user?.name || !user?.email) {
+        throw new Error('User name and email are required');
+    }
+
+    const name = escapeHtml(user.name);
+    const email = escapeHtml(user.email);
+    const role = escapeHtml(user.role || 'User');
+
+    const temporaryPassword = password
+        ? `<p><strong>Temporary Password:</strong> ${escapeHtml(password)}</p>`
+        : '';
+
+    const frontendUrl = (
+        process.env.FRONTEND_URL || 'http://localhost:5173'
+    ).replace(/\/+$/, '');
+
     const html = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <style>
-          body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-          .container { max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px; }
-          .header { background: #2563EB; color: white; padding: 20px; text-align: center; border-radius: 8px 8px 0 0; }
-          .content { padding: 20px; background: #f8fafc; }
-          .footer { padding: 20px; text-align: center; background: #f1f5f9; border-radius: 0 0 8px 8px; font-size: 12px; color: #666; }
-          .button { display: inline-block; padding: 12px 24px; background: #2563EB; color: white; text-decoration: none; border-radius: 5px; margin: 10px 0; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <div class="header">
-            <h1>Welcome to School Management System</h1>
-          </div>
-          <div class="content">
-            <h2>Hello ${user.name},</h2>
-            <p>Your account has been successfully created in the School Management System.</p>
-            <p><strong>Email:</strong> ${user.email}</p>
-            <p><strong>Role:</strong> ${user.role}</p>
-            ${password ? `<p><strong>Temporary Password:</strong> ${password}</p>` : ''}
-            <p><a href="${process.env.FRONTEND_URL || 'http://localhost:5173'}/login" class="button">Login to Your Account</a></p>
-            <p>Please change your password after your first login.</p>
-          </div>
-          <div class="footer">
-            <p>&copy; ${new Date().getFullYear()} School Management System. All rights reserved.</p>
-          </div>
-        </div>
-      </body>
-      </html>
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+            <style>
+                body {
+                    font-family: Arial, sans-serif;
+                    line-height: 1.6;
+                    color: #333;
+                    margin: 0;
+                    padding: 20px;
+                }
+
+                .container {
+                    max-width: 600px;
+                    margin: 0 auto;
+                    border: 1px solid #e0e0e0;
+                    border-radius: 8px;
+                    overflow: hidden;
+                }
+
+                .header {
+                    background: #2563EB;
+                    color: white;
+                    padding: 20px;
+                    text-align: center;
+                }
+
+                .content {
+                    padding: 25px;
+                    background: #f8fafc;
+                }
+
+                .footer {
+                    padding: 20px;
+                    text-align: center;
+                    background: #f1f5f9;
+                    font-size: 12px;
+                    color: #666;
+                }
+
+                .button {
+                    display: inline-block;
+                    padding: 12px 24px;
+                    background: #2563EB;
+                    color: white;
+                    text-decoration: none;
+                    border-radius: 5px;
+                    margin: 15px 0;
+                }
+            </style>
+        </head>
+
+        <body>
+
+            <div class="container">
+
+                <div class="header">
+                    <h1>Welcome to School Management System</h1>
+                </div>
+
+                <div class="content">
+
+                    <h2>Hello ${name},</h2>
+
+                    <p>
+                        Your account has been successfully created
+                        in the School Management System.
+                    </p>
+
+                    <p><strong>Email:</strong> ${email}</p>
+
+                    <p><strong>Role:</strong> ${role}</p>
+
+                    ${temporaryPassword}
+
+                    <p>
+                        <a
+                            href="${frontendUrl}/login"
+                            class="button"
+                        >
+                            Login to Your Account
+                        </a>
+                    </p>
+
+                    <p>
+                        Please change your temporary password
+                        after your first login.
+                    </p>
+
+                </div>
+
+                <div class="footer">
+                    <p>
+                        &copy; ${new Date().getFullYear()}
+                        School Management System.
+                        All rights reserved.
+                    </p>
+                </div>
+
+            </div>
+
+        </body>
+        </html>
     `;
 
     return await sendEmail({
-      to: user.email,
-      subject: 'Welcome to School Management System',
-      html,
+        to: user.email,
+        subject: 'Welcome to School Management System',
+        html,
     });
-  } catch (error) {
-    console.error('Welcome email failed:', error.message);
-    return null;
-  }
 };
+
+// ============================================
+// FEE REMINDER EMAIL
+// ============================================
 
 export const sendFeeReminder = async (student, fee) => {
-  try {
+    if (!student?.email) {
+        throw new Error('Student email is required');
+    }
+
+    const studentName = escapeHtml(student.name);
+    const rollNumber = escapeHtml(student.rollNumber || 'N/A');
+    const feeType = escapeHtml(fee.feeType);
+    const amount = escapeHtml(fee.amount);
+    const status = escapeHtml(fee.status);
+
+    const dueDate = fee.dueDate
+        ? new Date(fee.dueDate).toLocaleDateString()
+        : 'N/A';
+
+    const frontendUrl = (
+        process.env.FRONTEND_URL || 'http://localhost:5173'
+    ).replace(/\/+$/, '');
+
     const html = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <style>
-          body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-          .container { max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px; }
-          .header { background: #F59E0B; color: white; padding: 20px; text-align: center; border-radius: 8px 8px 0 0; }
-          .content { padding: 20px; background: #f8fafc; }
-          .fee-details { background: white; padding: 15px; border-radius: 5px; margin: 15px 0; border: 1px solid #e0e0e0; }
-          .footer { padding: 20px; text-align: center; background: #f1f5f9; border-radius: 0 0 8px 8px; font-size: 12px; color: #666; }
-          .button { display: inline-block; padding: 12px 24px; background: #2563EB; color: white; text-decoration: none; border-radius: 5px; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <div class="header">
-            <h2>Fee Payment Reminder</h2>
-          </div>
-          <div class="content">
-            <h2>Dear ${student.name},</h2>
-            <p>This is a reminder that your fee payment is due.</p>
-            <div class="fee-details">
-              <p><strong>Student:</strong> ${student.name}</p>
-              <p><strong>Roll Number:</strong> ${student.rollNumber || 'N/A'}</p>
-              <p><strong>Fee Type:</strong> ${fee.feeType}</p>
-              <p><strong>Amount:</strong> Rs. ${fee.amount}</p>
-              <p><strong>Due Date:</strong> ${new Date(fee.dueDate).toLocaleDateString()}</p>
-              <p><strong>Status:</strong> ${fee.status}</p>
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+
+            <style>
+                body {
+                    font-family: Arial, sans-serif;
+                    line-height: 1.6;
+                    color: #333;
+                }
+
+                .container {
+                    max-width: 600px;
+                    margin: 0 auto;
+                    padding: 20px;
+                    border: 1px solid #e0e0e0;
+                    border-radius: 8px;
+                }
+
+                .header {
+                    background: #F59E0B;
+                    color: white;
+                    padding: 20px;
+                    text-align: center;
+                }
+
+                .content {
+                    padding: 20px;
+                    background: #f8fafc;
+                }
+
+                .fee-details {
+                    background: white;
+                    padding: 15px;
+                    border-radius: 5px;
+                    margin: 15px 0;
+                    border: 1px solid #e0e0e0;
+                }
+
+                .button {
+                    display: inline-block;
+                    padding: 12px 24px;
+                    background: #2563EB;
+                    color: white;
+                    text-decoration: none;
+                    border-radius: 5px;
+                }
+            </style>
+        </head>
+
+        <body>
+
+            <div class="container">
+
+                <div class="header">
+                    <h2>Fee Payment Reminder</h2>
+                </div>
+
+                <div class="content">
+
+                    <h2>Dear ${studentName},</h2>
+
+                    <p>
+                        This is a reminder that your fee payment is due.
+                    </p>
+
+                    <div class="fee-details">
+
+                        <p>
+                            <strong>Student:</strong>
+                            ${studentName}
+                        </p>
+
+                        <p>
+                            <strong>Roll Number:</strong>
+                            ${rollNumber}
+                        </p>
+
+                        <p>
+                            <strong>Fee Type:</strong>
+                            ${feeType}
+                        </p>
+
+                        <p>
+                            <strong>Amount:</strong>
+                            Rs. ${amount}
+                        </p>
+
+                        <p>
+                            <strong>Due Date:</strong>
+                            ${escapeHtml(dueDate)}
+                        </p>
+
+                        <p>
+                            <strong>Status:</strong>
+                            ${status}
+                        </p>
+
+                    </div>
+
+                    <p>
+                        Please make the payment before the due date
+                        to avoid late fees.
+                    </p>
+
+                    <p>
+                        <a
+                            href="${frontendUrl}/student/fees"
+                            class="button"
+                        >
+                            View Fee Details
+                        </a>
+                    </p>
+
+                </div>
+
             </div>
-            <p>Please make the payment before the due date to avoid late fees.</p>
-            <p><a href="${process.env.FRONTEND_URL || 'http://localhost:5173'}/student/fees" class="button">View Fee Details</a></p>
-          </div>
-          <div class="footer">
-            <p>&copy; ${new Date().getFullYear()} School Management System. All rights reserved.</p>
-          </div>
-        </div>
-      </body>
-      </html>
+
+        </body>
+        </html>
     `;
 
     return await sendEmail({
-      to: student.email,
-      subject: 'Fee Payment Reminder',
-      html,
+        to: student.email,
+        subject: 'Fee Payment Reminder',
+        html,
     });
-  } catch (error) {
-    console.error('Fee reminder failed:', error.message);
-    return null;
-  }
 };
+
+// ============================================
+// PASSWORD RESET EMAIL
+// ============================================
 
 export const sendPasswordResetEmail = async (user, resetToken) => {
-  try {
-    const resetUrl = `${process.env.FRONTEND_URL || 'http://localhost:5173'}/reset-password/${resetToken}`;
+    if (!user?.name || !user?.email) {
+        throw new Error('User name and email are required');
+    }
+
+    if (!resetToken) {
+        throw new Error('Password reset token is required');
+    }
+
+    const name = escapeHtml(user.name);
+
+    const frontendUrl = (
+        process.env.FRONTEND_URL || 'http://localhost:5173'
+    ).replace(/\/+$/, '');
+
+    const resetUrl =
+        `${frontendUrl}/reset-password/${encodeURIComponent(resetToken)}`;
 
     const html = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <style>
-          body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-          .container { max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px; }
-          .header { background: #2563EB; color: white; padding: 20px; text-align: center; border-radius: 8px 8px 0 0; }
-          .content { padding: 20px; background: #f8fafc; }
-          .footer { padding: 20px; text-align: center; background: #f1f5f9; border-radius: 0 0 8px 8px; font-size: 12px; color: #666; }
-          .button { display: inline-block; padding: 12px 24px; background: #2563EB; color: white; text-decoration: none; border-radius: 5px; margin: 10px 0; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <div class="header">
-            <h2>Password Reset Request</h2>
-          </div>
-          <div class="content">
-            <h2>Hello ${user.name},</h2>
-            <p>You requested to reset your password. Click the button below to reset your password:</p>
-            <a href="${resetUrl}" class="button">Reset Password</a>
-            <p>Or copy and paste this link in your browser:</p>
-            <p><a href="${resetUrl}">${resetUrl}</a></p>
-            <p>This link expires in 30 minutes.</p>
-            <p>If you didn't request this, please ignore this email.</p>
-          </div>
-          <div class="footer">
-            <p>&copy; ${new Date().getFullYear()} School Management System. All rights reserved.</p>
-          </div>
-        </div>
-      </body>
-      </html>
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+
+            <style>
+                body {
+                    font-family: Arial, sans-serif;
+                    line-height: 1.6;
+                    color: #333;
+                }
+
+                .container {
+                    max-width: 600px;
+                    margin: 0 auto;
+                    padding: 20px;
+                    border: 1px solid #e0e0e0;
+                    border-radius: 8px;
+                }
+
+                .header {
+                    background: #2563EB;
+                    color: white;
+                    padding: 20px;
+                    text-align: center;
+                }
+
+                .content {
+                    padding: 20px;
+                    background: #f8fafc;
+                }
+
+                .button {
+                    display: inline-block;
+                    padding: 12px 24px;
+                    background: #2563EB;
+                    color: white;
+                    text-decoration: none;
+                    border-radius: 5px;
+                    margin: 10px 0;
+                }
+            </style>
+        </head>
+
+        <body>
+
+            <div class="container">
+
+                <div class="header">
+                    <h2>Password Reset Request</h2>
+                </div>
+
+                <div class="content">
+
+                    <h2>Hello ${name},</h2>
+
+                    <p>
+                        You requested to reset your password.
+                        Click the button below:
+                    </p>
+
+                    <a
+                        href="${resetUrl}"
+                        class="button"
+                    >
+                        Reset Password
+                    </a>
+
+                    <p>Or copy this link into your browser:</p>
+
+                    <p>
+                        <a href="${resetUrl}">
+                            ${resetUrl}
+                        </a>
+                    </p>
+
+                    <p>This link expires in 30 minutes.</p>
+
+                    <p>
+                        If you did not request this,
+                        please ignore this email.
+                    </p>
+
+                </div>
+
+            </div>
+
+        </body>
+        </html>
     `;
 
     return await sendEmail({
-      to: user.email,
-      subject: 'Password Reset Request',
-      html,
+        to: user.email,
+        subject: 'Password Reset Request',
+        html,
     });
-  } catch (error) {
-    console.error('Password reset email failed:', error.message);
-    return null;
-  }
 };
 
+// ============================================
+// DEFAULT EXPORT
+// ============================================
+
 export default {
-  sendEmail,
-  sendWelcomeEmail,
-  sendFeeReminder,
-  sendPasswordResetEmail,
+    sendEmail,
+    verifyEmailConnection,
+    sendWelcomeEmail,
+    sendFeeReminder,
+    sendPasswordResetEmail,
 };

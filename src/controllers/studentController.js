@@ -5,6 +5,7 @@ import Attendance from '../models/Attendance.js';
 import Result from '../models/Result.js';
 import Fee from '../models/Fee.js';
 import Exam from '../models/Exam.js';
+import { sendWelcomeEmail } from '../utils/emailService.js';
 import mongoose from 'mongoose';
 
 // ============================================
@@ -216,11 +217,25 @@ export const createStudent = async (req, res) => {
       $push: { students: student._id },
     });
 
+    // Send welcome email — log result so we can see failures
+    let emailSent = false;
+    let emailErrorMsg = null;
+    try {
+      await sendWelcomeEmail(user, password);
+      emailSent = true;
+      console.log('✅ Welcome email sent to student:', user.email);
+    } catch (emailError) {
+      console.error('❌ Welcome email failed for student:', emailError.message);
+      emailErrorMsg = emailError.message;
+    }
+
     res.status(201).json({
       success: true,
       message: 'Student created successfully',
       student,
       temporaryPassword: password,
+      emailSent,
+      emailError: emailSent ? undefined : emailErrorMsg,
     });
   } catch (error) {
     console.error('❌ Create student error:', error);

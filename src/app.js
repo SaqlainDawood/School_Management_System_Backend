@@ -66,6 +66,7 @@ const allowedOrigins = [
   'http://localhost:3000',
   'http://localhost:5000',
   'https://schoolmanagementsystem-sigma-smoky.vercel.app',
+  'https://schoolmanagementsystem-bbie68xhd-saqlain-dawoods-projects.vercel.app/',
   process.env.FRONTEND_URL,
 ].filter(Boolean);
 
