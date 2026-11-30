@@ -482,7 +482,7 @@ export const sendPasswordResetEmail = async (user, resetToken) => {
                     display: inline-block;
                     padding: 12px 24px;
                     background: #2563EB;
-                    color: white;
+                    color: #ffff;
                     text-decoration: none;
                     border-radius: 5px;
                     margin: 10px 0;
