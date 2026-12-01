@@ -2,6 +2,7 @@
 import express from 'express';
 import {
   createFee,
+  createBulkFees,
   getFees,
   getFee,
   updateFee,
@@ -33,6 +34,14 @@ router.get('/my-fees', authorize('student'), getMyFees);
 // ============================================
 // MAIN CRUD ROUTES
 // ============================================
+// Bulk issue (must come before /:id)
+router.post(
+  '/bulk',
+  authorize('admin', 'superadmin'),
+  validate(feeValidation.bulk),
+  createBulkFees
+);
+
 router
   .route('/')
   .post(

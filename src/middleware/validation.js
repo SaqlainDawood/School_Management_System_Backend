@@ -122,6 +122,8 @@ export const examValidation = {
 /**
  * Fee validation rules
  */
+const FEE_PERIODS = ['monthly', 'quarterly', 'half_yearly', 'annual'];
+
 export const feeValidation = {
   create: [
     body('student')
@@ -156,11 +158,70 @@ export const feeValidation = {
       .matches(/^\d{4}-\d{4}$/)
       .withMessage('Academic year must be in format YYYY-YYYY'),
     
-    body('semester')
+    body('feePeriod')
       .optional()
-      .isIn(['semester1', 'semester2', 'annual'])
-      .withMessage('Invalid semester'),
+      .isIn(FEE_PERIODS)
+      .withMessage('Invalid fee period'),
     
+    body('remarks')
+      .optional()
+      .isString()
+      .withMessage('Remarks must be a string'),
+  ],
+
+  // Bulk voucher: whole class (or section), or a chosen list of students
+  bulk: [
+    body('classId')
+      .notEmpty()
+      .withMessage('Class is required')
+      .isMongoId()
+      .withMessage('Invalid class ID'),
+
+    body('section')
+      .optional({ values: 'falsy' })
+      .isString()
+      .withMessage('Section must be a string'),
+
+    body('studentIds')
+      .optional()
+      .isArray()
+      .withMessage('studentIds must be an array'),
+
+    body('studentIds.*')
+      .isMongoId()
+      .withMessage('Invalid student ID in list'),
+
+    body('feeType')
+      .notEmpty()
+      .withMessage('Fee type is required')
+      .isIn(['tuition', 'transport', 'library', 'lab', 'exam', 'admission', 'other'])
+      .withMessage('Invalid fee type'),
+
+    body('amount')
+      .notEmpty()
+      .withMessage('Amount is required')
+      .isNumeric()
+      .withMessage('Amount must be a number')
+      .custom((value) => parseFloat(value) > 0)
+      .withMessage('Amount must be greater than 0'),
+
+    body('dueDate')
+      .notEmpty()
+      .withMessage('Due date is required')
+      .isISO8601()
+      .withMessage('Invalid date format. Use YYYY-MM-DD'),
+
+    body('academicYear')
+      .notEmpty()
+      .withMessage('Academic year is required')
+      .matches(/^\d{4}-\d{4}$/)
+      .withMessage('Academic year must be in format YYYY-YYYY'),
+
+    body('feePeriod')
+      .optional()
+      .isIn(FEE_PERIODS)
+      .withMessage('Invalid fee period'),
+
     body('remarks')
       .optional()
       .isString()

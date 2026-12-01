@@ -81,7 +81,7 @@ export const generateFeeVoucherHTML = (fee, student, school) => {
             <div class="info-group">
               <div class="label">Fee Details</div>
               <div class="value" style="text-transform: capitalize;">${fee.feeType}</div>
-              <div class="sub-value">Semester: ${fee.semester}</div>
+              <div class="sub-value">Fee Period: ${({ monthly: 'Monthly', quarterly: 'Quarterly', half_yearly: 'Half-Yearly', annual: 'Annual' })[fee.feePeriod] || fee.feePeriod || 'Annual'}</div>
               <div class="sub-value">Due Date: ${new Date(fee.dueDate).toLocaleDateString()}</div>
             </div>
             <div class="info-group">

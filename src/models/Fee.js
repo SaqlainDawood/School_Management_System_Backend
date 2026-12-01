@@ -96,9 +96,15 @@ const feeSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    // School-style fee period (replaces the old university "semester")
+    feePeriod: {
+      type: String,
+      enum: ['monthly', 'quarterly', 'half_yearly', 'annual'],
+      default: 'annual',
+    },
+    // Legacy field: kept only so old records still load. Not used for new fees.
     semester: {
       type: String,
-      required: true,
       enum: ['semester1', 'semester2', 'annual'],
     },
     isActive: {

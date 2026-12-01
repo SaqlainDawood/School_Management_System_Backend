@@ -19,7 +19,7 @@ export const createFee = async (req, res) => {
       amount,
       dueDate,
       academicYear,
-      semester,
+      feePeriod,
       remarks,
     } = req.body;
 
@@ -73,7 +73,7 @@ export const createFee = async (req, res) => {
       amount: parseFloat(amount),
       dueDate: new Date(dueDate),
       academicYear,
-      semester: semester || 'semester1',
+      feePeriod: feePeriod || 'annual',
       remarks: remarks || '',
       createdBy: req.user.id,
       remainingAmount: parseFloat(amount),
@@ -102,6 +102,105 @@ export const createFee = async (req, res) => {
     res.status(500).json({
       success: false,
       message: error.message || 'Failed to create fee',
+    });
+  }
+};
+
+// ============================================
+// CREATE FEES IN BULK (whole class / section / chosen students)
+// ============================================
+export const createBulkFees = async (req, res) => {
+  try {
+    const {
+      classId,
+      section,
+      studentIds,
+      feeType,
+      amount,
+      dueDate,
+      academicYear,
+      feePeriod,
+      remarks,
+    } = req.body;
+
+    // Pick the students: an explicit list, or everyone active in the class
+    const studentQuery = { class: classId, status: 'active' };
+    if (section) studentQuery.section = section;
+    if (Array.isArray(studentIds) && studentIds.length > 0) {
+      studentQuery._id = { $in: studentIds };
+    }
+
+    const students = await Student.find(studentQuery).select('_id class');
+
+    if (students.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'No active students found for the selected class/section',
+      });
+    }
+
+    const due = new Date(dueDate);
+    const period = feePeriod || 'annual';
+
+    // Skip students who already have the same voucher (same type, year,
+    // period and due-date month) so a double click never creates duplicates.
+    const monthStart = new Date(due.getFullYear(), due.getMonth(), 1);
+    const monthEnd = new Date(due.getFullYear(), due.getMonth() + 1, 1);
+
+    const existing = await Fee.find({
+      student: { $in: students.map((s) => s._id) },
+      feeType,
+      academicYear,
+      feePeriod: period,
+      dueDate: { $gte: monthStart, $lt: monthEnd },
+    }).select('student');
+
+    const alreadyHave = new Set(existing.map((f) => String(f.student)));
+    const toCreate = students.filter((s) => !alreadyHave.has(String(s._id)));
+
+    const numericAmount = parseFloat(amount);
+
+    const docs = toCreate.map((s) => ({
+      student: s._id,
+      class: s.class,
+      feeType,
+      amount: numericAmount,
+      dueDate: due,
+      academicYear,
+      feePeriod: period,
+      remarks: remarks || '',
+      createdBy: req.user.id,
+      remainingAmount: numericAmount,
+      status: 'pending',
+    }));
+
+    const created = docs.length > 0 ? await Fee.insertMany(docs) : [];
+
+    console.log(
+      `✅ Bulk fees: ${created.length} created, ${alreadyHave.size} skipped (duplicates)`
+    );
+
+    res.status(201).json({
+      success: true,
+      message: `${created.length} fee voucher(s) issued`,
+      createdCount: created.length,
+      skippedCount: alreadyHave.size,
+      totalStudents: students.length,
+    });
+  } catch (error) {
+    console.error('❌ Bulk create fee error:', error);
+
+    if (error.name === 'ValidationError') {
+      const messages = Object.values(error.errors).map((err) => err.message);
+      return res.status(400).json({
+        success: false,
+        message: `Validation failed: ${messages.join(', ')}`,
+      });
+    }
+
+    res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to create bulk fees',
     });
   }
 };
@@ -550,7 +649,7 @@ export const generateFeeChallan = async (req, res) => {
         paymentDate: fee.paymentDate,
         receiptNumber: fee.receiptNumber,
         academicYear: fee.academicYear,
-        semester: fee.semester,
+        feePeriod: fee.feePeriod || fee.semester,
       },
     });
   } catch (error) {
