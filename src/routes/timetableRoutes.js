@@ -8,6 +8,7 @@ import {
   getClassTimetable,
   getTeacherTimetable,
   getMyTimetable,
+  getMySchedule,
 } from '../controllers/timetableController.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { validate, idParam } from '../middleware/validation.js';
@@ -18,6 +19,9 @@ router.use(protect);
 
 // Student's own timetable (BEFORE /:id)
 router.get('/my-timetable', authorize('student'), getMyTimetable);
+
+// Logged-in teacher's own weekly schedule (BEFORE /:id)
+router.get('/my-schedule', authorize('teacher'), getMySchedule);
 
 router
   .route('/')
