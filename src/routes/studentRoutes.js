@@ -10,24 +10,50 @@ import {
   getStudentFees,
   getStudentDashboard,
   getStudentProfile,
+  enrollStudent,
+  checkEnrollmentAvailability,
 } from '../controllers/studentController.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { validate, studentValidation, idParam } from '../middleware/validation.js';
+import { uploadAvatarSingle } from '../config/multer.js';
 
 const router = express.Router();
 
 // All routes are protected
 router.use(protect);
-
-// ============================================
-// ⚠️ SPECIFIC ROUTES MUST COME FIRST (BEFORE /:id)
-// ============================================
-
 // Student profile (for logged-in student)
 router.get('/profile', authorize('student'), getStudentProfile);
 
 // Student dashboard (for logged-in student)
 router.get('/dashboard', authorize('student'), getStudentDashboard);
+
+// ============================================
+// ENROLLMENT WIZARD (multipart: fields + `avatar` image)
+// ============================================
+const handleAvatarUpload = (req, res, next) => {
+  uploadAvatarSingle('avatar')(req, res, (err) => {
+    if (!err) return next();
+    const message =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'Photo must be 5 MB or smaller'
+        : err.code === 'LIMIT_UNEXPECTED_FILE'
+        ? 'Unexpected file field. Use "avatar".'
+        : err.message || 'Invalid upload';
+    return res.status(400).json({ success: false, message, errors: { avatar: message } });
+  });
+};
+
+router.get(
+  '/enroll/check',
+  authorize('admin', 'superadmin'),
+  checkEnrollmentAvailability
+);
+router.post(
+  '/enroll',
+  authorize('admin', 'superadmin'),
+  handleAvatarUpload,
+  enrollStudent
+);
 
 // ============================================
 // MAIN CRUD ROUTES

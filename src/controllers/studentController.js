@@ -5,7 +5,11 @@ import Attendance from '../models/Attendance.js';
 import Result from '../models/Result.js';
 import Fee from '../models/Fee.js';
 import Exam from '../models/Exam.js';
+import Section from '../models/Section.js';
 import { sendWelcomeEmail } from '../utils/emailService.js';
+import { uploadToCloudinary, deleteFromCloudinary } from '../config/cloudinary.js';
+import { hasValidImageSignature } from '../config/multer.js';
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 
 // ============================================
@@ -272,6 +276,374 @@ export const createStudent = async (req, res) => {
       success: false,
       message: error.message || 'Failed to create student',
     });
+  }
+};
+
+
+// ============================================
+// STUDENT ENROLLMENT (multi-step wizard endpoint)
+// ============================================
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const PHONE_RE = /^\+?[\d\s-]{10,15}$/;
+const CNIC_RE = /^\d{5}-\d{7}-\d{1}$/;
+const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', ''];
+const STATUSES = ['active', 'inactive', 'graduated', 'transferred', 'suspended'];
+
+const str = (v) => (typeof v === 'string' ? v.trim() : '');
+
+const generateTempPassword = () =>
+  crypto.randomBytes(9).toString('base64url').slice(0, 10);
+
+/**
+ * Validate and normalise the enrollment payload.
+ * Returns { errors, data }. `errors` is a { field: message } map.
+ */
+const parseEnrollmentBody = (body) => {
+  const errors = {};
+  const d = {
+    name: str(body.name),
+    email: str(body.email).toLowerCase(),
+    dateOfBirth: str(body.dateOfBirth),
+    gender: str(body.gender),
+    phone: str(body.phone),
+    bloodGroup: str(body.bloodGroup),
+    religion: str(body.religion),
+    nationality: str(body.nationality),
+    address: str(body.address),
+    fatherName: str(body.fatherName),
+    fatherPhone: str(body.fatherPhone),
+    fatherOccupation: str(body.fatherOccupation),
+    fatherCnic: str(body.fatherCnic),
+    motherName: str(body.motherName),
+    motherPhone: str(body.motherPhone),
+    guardianName: str(body.guardianName),
+    guardianRelation: str(body.guardianRelation),
+    emergencyPhone: str(body.emergencyPhone),
+    studentId: str(body.studentId),
+    rollNumber: str(body.rollNumber),
+    classId: str(body.class),
+    sectionId: str(body.sectionId),
+    status: str(body.status) || 'active',
+    enrollmentDate: str(body.enrollmentDate),
+  };
+
+  if (d.name.length < 2 || d.name.length > 50) errors.name = 'Name must be 2-50 characters';
+  if (!EMAIL_RE.test(d.email)) errors.email = 'A valid email is required';
+
+  const dob = new Date(d.dateOfBirth);
+  if (!d.dateOfBirth || Number.isNaN(dob.getTime())) errors.dateOfBirth = 'A valid date of birth is required';
+  else if (dob > new Date()) errors.dateOfBirth = 'Date of birth cannot be in the future';
+
+  if (!['male', 'female', 'other'].includes(d.gender)) errors.gender = 'Invalid gender';
+  if (d.phone && !PHONE_RE.test(d.phone)) errors.phone = 'Invalid phone number';
+  if (!BLOOD_GROUPS.includes(d.bloodGroup)) errors.bloodGroup = 'Invalid blood group';
+
+  if (!d.fatherName) errors.fatherName = "Father's name is required";
+  if (!d.fatherPhone) errors.fatherPhone = "Father's phone is required";
+  else if (!PHONE_RE.test(d.fatherPhone)) errors.fatherPhone = 'Invalid phone number';
+  if (d.fatherCnic && !CNIC_RE.test(d.fatherCnic)) errors.fatherCnic = 'CNIC must look like 12345-6789012-3';
+  if (d.motherPhone && !PHONE_RE.test(d.motherPhone)) errors.motherPhone = 'Invalid phone number';
+  if (d.emergencyPhone && !PHONE_RE.test(d.emergencyPhone)) errors.emergencyPhone = 'Invalid phone number';
+
+  if (!d.studentId) errors.studentId = 'Student ID is required';
+  if (!d.rollNumber) errors.rollNumber = 'Roll number is required';
+  if (!d.classId) errors.class = 'Class is required';
+  else if (!mongoose.Types.ObjectId.isValid(d.classId)) errors.class = 'Invalid class';
+  if (d.sectionId && !mongoose.Types.ObjectId.isValid(d.sectionId)) errors.sectionId = 'Invalid section';
+  if (!STATUSES.includes(d.status)) errors.status = 'Invalid status';
+
+  let enrollmentDate = d.enrollmentDate ? new Date(d.enrollmentDate) : new Date();
+  if (Number.isNaN(enrollmentDate.getTime())) {
+    errors.enrollmentDate = 'Invalid enrollment date';
+    enrollmentDate = new Date();
+  }
+  d.enrollmentDateParsed = enrollmentDate;
+  d.dobParsed = dob;
+
+  return { errors, data: d };
+};
+
+/**
+ * Resolve the class + section and run every academic check shared by
+ * the live availability check and the final enrollment.
+ * Returns { error: { status, message, field }, classData, section }.
+ */
+const resolveAcademicTarget = async ({ classId, sectionId, studentId, rollNumber }) => {
+  const classData = await Class.findById(classId);
+  if (!classData) return { error: { status: 404, field: 'class', message: 'Class not found' } };
+  if (classData.status && classData.status !== 'active') {
+    return { error: { status: 400, field: 'class', message: 'This class is not accepting enrollments' } };
+  }
+
+  const classSectionIds = (classData.sections || []).map(String);
+  let section = null;
+  if (classSectionIds.length > 0) {
+    if (!sectionId) {
+      return { error: { status: 400, field: 'sectionId', message: 'Please select a section for this class' } };
+    }
+    if (!classSectionIds.includes(String(sectionId))) {
+      return { error: { status: 400, field: 'sectionId', message: 'Selected section does not belong to this class' } };
+    }
+    section = await Section.findById(sectionId);
+    if (!section) return { error: { status: 404, field: 'sectionId', message: 'Section not found' } };
+  } else if (sectionId) {
+    return { error: { status: 400, field: 'sectionId', message: 'This class has no sections' } };
+  }
+
+  const capacity = Number(classData.capacity) || 0;
+  const enrolled = (classData.students || []).length;
+  if (capacity > 0 && enrolled >= capacity) {
+    return {
+      error: {
+        status: 400,
+        field: 'class',
+        message: `"${classData.name}" is full (${enrolled}/${capacity}). Choose another class.`,
+      },
+    };
+  }
+
+  const sectionName = section ? section.name : '';
+  if (studentId) {
+    const dup = await Student.exists({ studentId, class: classData._id, section: sectionName });
+    if (dup) {
+      return {
+        error: {
+          status: 409,
+          field: 'studentId',
+          message: `Student ID "${studentId}" already exists in ${classData.name}${sectionName ? ` - Section ${sectionName}` : ''}`,
+        },
+      };
+    }
+  }
+  if (rollNumber) {
+    const dup = await Student.exists({ rollNumber, class: classData._id, section: sectionName });
+    if (dup) {
+      return {
+        error: {
+          status: 409,
+          field: 'rollNumber',
+          message: `Roll number "${rollNumber}" already exists in ${classData.name}${sectionName ? ` - Section ${sectionName}` : ''}`,
+        },
+      };
+    }
+  }
+
+  return { classData, section, sectionName, capacity, enrolled };
+};
+
+// @route GET /api/students/enroll/check?class=&sectionId=&studentId=&rollNumber=&email=
+export const checkEnrollmentAvailability = async (req, res) => {
+  try {
+    const classId = str(req.query.class);
+    const sectionId = str(req.query.sectionId);
+    const studentId = str(req.query.studentId);
+    const rollNumber = str(req.query.rollNumber);
+    const email = str(req.query.email).toLowerCase();
+
+    if (!mongoose.Types.ObjectId.isValid(classId)) {
+      return res.status(400).json({ success: false, field: 'class', message: 'Invalid class' });
+    }
+    if (sectionId && !mongoose.Types.ObjectId.isValid(sectionId)) {
+      return res.status(400).json({ success: false, field: 'sectionId', message: 'Invalid section' });
+    }
+
+    if (email) {
+      if (!EMAIL_RE.test(email)) {
+        return res.status(400).json({ success: false, field: 'email', message: 'A valid email is required' });
+      }
+      if (await User.exists({ email })) {
+        return res.status(409).json({ success: false, field: 'email', message: `Email "${email}" is already registered` });
+      }
+    }
+
+    const result = await resolveAcademicTarget({ classId, sectionId, studentId, rollNumber });
+    if (result.error) {
+      return res.status(result.error.status).json({
+        success: false,
+        field: result.error.field,
+        message: result.error.message,
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      available: true,
+      capacity: result.capacity,
+      enrolled: result.enrolled,
+    });
+  } catch (error) {
+    console.error('Enrollment check error:', error.message);
+    res.status(500).json({ success: false, message: 'Failed to check availability' });
+  }
+};
+
+// @route POST /api/students/enroll   (multipart/form-data, optional `avatar` file)
+export const enrollStudent = async (req, res) => {
+  // Track everything we create so a failure can be rolled back.
+  const created = { userId: null, studentId: null, classId: null, sectionId: null, publicId: null };
+
+  const rollback = async () => {
+    try {
+      if (created.studentId && created.classId) {
+        await Class.findByIdAndUpdate(created.classId, { $pull: { students: created.studentId } });
+      }
+      if (created.studentId && created.sectionId) {
+        await Section.findByIdAndUpdate(created.sectionId, { $pull: { students: created.studentId } });
+      }
+      if (created.studentId) await Student.findByIdAndDelete(created.studentId);
+      if (created.userId) await User.findByIdAndDelete(created.userId);
+      if (created.publicId) await deleteFromCloudinary(created.publicId);
+    } catch (cleanupError) {
+      console.error('Enrollment rollback failed:', cleanupError.message);
+    }
+  };
+
+  try {
+    const { errors, data } = parseEnrollmentBody(req.body || {});
+
+    if (!req.file) {
+      errors.avatar = 'A student profile photo is required';
+    } else if (!hasValidImageSignature(req.file.buffer)) {
+      errors.avatar = 'The uploaded file is not a valid JPG, PNG or WEBP image';
+    }
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please correct the highlighted fields',
+        errors,
+      });
+    }
+
+    if (await User.exists({ email: data.email })) {
+      return res.status(409).json({
+        success: false,
+        message: `Email "${data.email}" is already registered`,
+        errors: { email: 'This email is already registered' },
+      });
+    }
+
+    const target = await resolveAcademicTarget(data);
+    if (target.error) {
+      return res.status(target.error.status).json({
+        success: false,
+        message: target.error.message,
+        errors: { [target.error.field]: target.error.message },
+      });
+    }
+    const { classData, section, sectionName } = target;
+
+    // 1. Photo -> Cloudinary
+    let photo;
+    try {
+      photo = await uploadToCloudinary(req.file, 'avatars');
+    } catch (uploadError) {
+      console.error('Enrollment photo upload failed:', uploadError.message);
+      return res.status(502).json({
+        success: false,
+        message: 'Photo upload failed. Please try again.',
+        errors: { avatar: 'Photo upload failed' },
+      });
+    }
+    created.publicId = photo.publicId;
+
+    // 2. User account (password hashed by the User pre-save hook)
+    const password = generateTempPassword();
+    const user = await User.create({
+      name: data.name,
+      email: data.email,
+      password,
+      role: 'student',
+      phone: data.phone,
+      address: { street: data.address },
+      avatar: photo.url,
+      avatarPublicId: photo.publicId,
+      isActive: true,
+      isVerified: true,
+    });
+    created.userId = user._id;
+
+    // 3. Student record
+    const student = await Student.create({
+      user: user._id,
+      studentId: data.studentId,
+      rollNumber: data.rollNumber,
+      class: classData._id,
+      section: sectionName,
+      dateOfBirth: data.dobParsed,
+      gender: data.gender,
+      phone: data.phone,
+      bloodGroup: data.bloodGroup,
+      religion: data.religion,
+      nationality: data.nationality,
+      address: {
+        permanent: { street: data.address },
+        current: { street: data.address },
+      },
+      fatherName: data.fatherName,
+      fatherPhone: data.fatherPhone,
+      fatherOccupation: data.fatherOccupation,
+      fatherCnic: data.fatherCnic,
+      motherName: data.motherName,
+      motherPhone: data.motherPhone,
+      emergencyContact: {
+        name: data.guardianName,
+        relation: data.guardianRelation,
+        phone: data.emergencyPhone,
+      },
+      enrollmentDate: data.enrollmentDateParsed,
+      status: data.status,
+    });
+    created.studentId = student._id;
+
+    // 4. Keep Class / Section student arrays consistent
+    await Class.findByIdAndUpdate(classData._id, { $addToSet: { students: student._id } });
+    created.classId = classData._id;
+    if (section) {
+      await Section.findByIdAndUpdate(section._id, { $addToSet: { students: student._id } });
+      created.sectionId = section._id;
+    }
+
+    // 5. Welcome email (non-fatal)
+    let emailSent = false;
+    try {
+      await sendWelcomeEmail(user, password);
+      emailSent = true;
+    } catch (emailError) {
+      console.error('Welcome email failed for new student:', emailError.message);
+    }
+
+    const populated = await Student.findById(student._id)
+      .populate('user', 'name email avatar')
+      .populate('class', 'name code');
+
+    res.status(201).json({
+      success: true,
+      message: 'Student enrolled successfully',
+      student: populated,
+      temporaryPassword: password,
+      emailSent,
+    });
+  } catch (error) {
+    console.error('Enroll student error:', error.message);
+    await rollback();
+
+    if (error.code === 11000) {
+      const field = Object.keys(error.keyPattern || {})[0];
+      const label = field === 'rollNumber' ? 'Roll number' : field === 'studentId' ? 'Student ID' : field === 'email' ? 'Email' : field;
+      return res.status(409).json({
+        success: false,
+        message: `${label} already exists`,
+        errors: { [field === 'email' ? 'email' : field]: `${label} already exists` },
+      });
+    }
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({
+        success: false,
+        message: `Validation failed: ${Object.values(error.errors).map((e) => e.message).join(', ')}`,
+      });
+    }
+    res.status(500).json({ success: false, message: 'Failed to enroll student. No data was saved.' });
   }
 };
 

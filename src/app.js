@@ -173,17 +173,24 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Keep this middleware if existing controllers use req.files
 // from express-fileupload. Multer routes can use their own middleware.
-app.use(
-  fileUpload({
-    useTempFiles: true,
-    tempFileDir: '/tmp/',
-    limits: {
-      fileSize: 50 * 1024 * 1024,
-    },
-    abortOnLimit: true,
-    createParentPath: false,
-  })
-);
+const expressFileUpload = fileUpload({
+  useTempFiles: true,
+  tempFileDir: '/tmp/',
+  limits: {
+    fileSize: 50 * 1024 * 1024,
+  },
+  abortOnLimit: true,
+  createParentPath: false,
+});
+
+// The student enrollment endpoint parses its own multipart body with Multer.
+// Running express-fileupload first would consume the stream and break Multer.
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/students/enroll')) {
+    return next();
+  }
+  return expressFileUpload(req, res, next);
+});
 
 // ============================================
 // COMPRESSION
