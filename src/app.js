@@ -183,10 +183,16 @@ const expressFileUpload = fileUpload({
   createParentPath: false,
 });
 
-// The student enrollment endpoint parses its own multipart body with Multer.
-// Running express-fileupload first would consume the stream and break Multer.
+// These endpoints parse their own multipart body with Multer.
+// Running express-fileupload first would consume the stream and Multer would
+// fail with "Unexpected end of form".
+const MULTER_ONLY_PATHS = [
+  /^\/api\/students\/enroll/,
+  /^\/api\/teachers\/register$/,
+  /^\/api\/teachers\/[a-f\d]{24}\/documents$/i,
+];
 app.use((req, res, next) => {
-  if (req.path.startsWith('/api/students/enroll')) {
+  if (MULTER_ONLY_PATHS.some((re) => re.test(req.path))) {
     return next();
   }
   return expressFileUpload(req, res, next);
