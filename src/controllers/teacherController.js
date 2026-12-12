@@ -1,11 +1,26 @@
 import Teacher from '../models/Teacher.js';
 import User from '../models/User.js';
 import Class from '../models/Class.js';
+import Subject from '../models/Subject.js';
+import Department from '../models/Department.js';
 import Attendance from '../models/Attendance.js';
 import Assignment from '../models/Assignment.js';
 import Student from '../models/Student.js';
-import { sendWelcomeEmail } from '../utils/emailService.js';
+import { deleteFromCloudinary } from '../config/cloudinary.js';
+import {
+  escapeRegex,
+  generateUnusablePassword,
+  issueInvite,
+  normalizeAddress,
+} from '../utils/teacherHelpers.js';
 import mongoose from 'mongoose';
+
+const isPrivileged = (user) => ['admin', 'superadmin'].includes(user?.role);
+
+// Sensitive data (pay, bank details, uploaded documents) is only ever
+// returned to administrators, and never in list responses.
+const LIST_EXCLUDE = '-salary -bankInfo -documents';
+const DETAIL_EXCLUDE_NON_ADMIN = '-salary -bankInfo -documents';
 
 // ============================================
 // GET ALL TEACHERS
@@ -18,18 +33,28 @@ export const getTeachers = async (req, res) => {
     if (department) query.department = department;
     if (status) query.status = status;
     if (search) {
+      const rx = new RegExp(escapeRegex(String(search).trim()), 'i');
+      const matchingUsers = await User.find({
+        role: 'teacher',
+        $or: [{ name: rx }, { email: rx }],
+      })
+        .select('_id')
+        .lean();
       query.$or = [
-        { teacherId: { $regex: search, $options: 'i' } },
-        { name: { $regex: search, $options: 'i' } },
+        { teacherId: rx },
+        { department: rx },
+        { designation: rx },
+        { user: { $in: matchingUsers.map((u) => u._id) } },
       ];
     }
 
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 100);
     const skip = (page - 1) * limit;
     const total = await Teacher.countDocuments(query);
 
     const teachers = await Teacher.find(query)
+      .select(LIST_EXCLUDE)
       .populate('user', 'name email avatar')
       .populate('classes', 'name code')
       .populate('subjects', 'name code')
@@ -49,7 +74,7 @@ export const getTeachers = async (req, res) => {
       teachers,
     });
   } catch (error) {
-    console.error('Get teachers error:', error);
+    console.error('Get teachers error:', error.message);
     res.status(500).json({
       success: false,
       message: error.message,
@@ -58,12 +83,11 @@ export const getTeachers = async (req, res) => {
 };
 
 // ============================================
-// CREATE TEACHER
+// CREATE TEACHER (legacy JSON endpoint — the wizard uses /register)
 // ============================================
 export const createTeacher = async (req, res) => {
+  let createdUserId = null;
   try {
-    console.log('📥 Received teacher data:', req.body);
-
     const {
       name,
       email,
@@ -101,43 +125,34 @@ export const createTeacher = async (req, res) => {
       });
     }
 
-    // Check if teacher ID exists
-    const existingTeacher = await Teacher.findOne({ teacherId });
-    if (existingTeacher) {
+    if (await Teacher.findOne({ teacherId })) {
       return res.status(400).json({
         success: false,
         message: 'Teacher ID already exists',
       });
     }
 
-    // Check if email exists
-    const existingUser = await User.findOne({ email });
-    if (existingUser) {
+    if (await User.findOne({ email: String(email).toLowerCase().trim() })) {
       return res.status(400).json({
         success: false,
         message: 'Email already exists',
       });
     }
 
-    // Create user
-    const password = Math.random().toString(36).slice(-8);
-    console.log('📝 Creating user with password:', password);
-
+    // Random password nobody sees; the teacher sets their own via email.
     const user = await User.create({
       name,
       email,
-      password,
+      password: generateUnusablePassword(),
       role: 'teacher',
       phone: phone || '',
-      address: address || '',
+      address: normalizeAddress(address),
       isActive: true,
       isVerified: true,
     });
+    createdUserId = user._id;
 
-    console.log('✅ User created:', user._id);
-
-    // Create teacher
-    const teacherData = {
+    const teacher = await Teacher.create({
       user: user._id,
       teacherId,
       qualification,
@@ -145,7 +160,7 @@ export const createTeacher = async (req, res) => {
       dateOfBirth: new Date(dateOfBirth),
       gender,
       phone: phone || '',
-      address: address || '',
+      address: normalizeAddress(address),
       department,
       designation,
       experience: experience || { years: 0, details: '' },
@@ -153,33 +168,26 @@ export const createTeacher = async (req, res) => {
       bankInfo: bankInfo || { bankName: '', accountNumber: '', routingNumber: '' },
       status: status || 'active',
       joinDate: new Date(),
-    };
+    });
 
-    const teacher = await Teacher.create(teacherData);
-    console.log('✅ Teacher created:', teacher._id);
+    const { emailSent } = await issueInvite(user, { teacherId: teacher.teacherId });
 
-    // Send welcome email — log result so we can see failures
-    let emailSent = false;
-    let emailErrorMsg = null;
-    try {
-      await sendWelcomeEmail(user, password);
-      emailSent = true;
-      console.log('✅ Welcome email sent to teacher:', user.email);
-    } catch (emailError) {
-      console.error('❌ Welcome email failed for teacher:', emailError.message);
-      emailErrorMsg = emailError.message;
-    }
+    const safeTeacher = await Teacher.findById(teacher._id)
+      .select(LIST_EXCLUDE)
+      .populate('user', 'name email avatar');
 
     res.status(201).json({
       success: true,
       message: 'Teacher created successfully',
-      teacher,
-      temporaryPassword: password,
+      teacher: safeTeacher,
       emailSent,
-      emailError: emailSent ? undefined : emailErrorMsg,
     });
   } catch (error) {
-    console.error('❌ Create teacher error:', error);
+    console.error('Create teacher error:', error.message);
+
+    if (createdUserId) {
+      await User.findByIdAndDelete(createdUserId).catch(() => {});
+    }
 
     if (error.name === 'CastError') {
       return res.status(400).json({
@@ -216,6 +224,7 @@ export const createTeacher = async (req, res) => {
 export const getTeacher = async (req, res) => {
   try {
     const teacher = await Teacher.findById(req.params.id)
+      .select(isPrivileged(req.user) ? '' : DETAIL_EXCLUDE_NON_ADMIN)
       .populate('user', 'name email avatar phone address')
       .populate('classes', 'name code')
       .populate('subjects', 'name code');
@@ -232,7 +241,7 @@ export const getTeacher = async (req, res) => {
       teacher,
     });
   } catch (error) {
-    console.error('Get teacher error:', error);
+    console.error('Get teacher error:', error.message);
     res.status(500).json({
       success: false,
       message: error.message,
@@ -255,19 +264,23 @@ export const updateTeacher = async (req, res) => {
 
     const updateData = { ...req.body };
     delete updateData.user;
+    if (updateData.address !== undefined) {
+      updateData.address = normalizeAddress(updateData.address);
+    }
 
     const updatedTeacher = await Teacher.findByIdAndUpdate(
       req.params.id,
       updateData,
       { new: true, runValidators: true }
-    );
+    ).select(LIST_EXCLUDE);
 
-    if (req.body.name || req.body.email || req.body.phone) {
-      await User.findByIdAndUpdate(teacher.user, {
-        name: req.body.name,
-        email: req.body.email,
-        phone: req.body.phone,
-      });
+    const userUpdate = {};
+    if (req.body.name) userUpdate.name = req.body.name;
+    if (req.body.email) userUpdate.email = req.body.email;
+    if (req.body.phone !== undefined) userUpdate.phone = req.body.phone;
+    if (updateData.address !== undefined) userUpdate.address = updateData.address;
+    if (Object.keys(userUpdate).length > 0) {
+      await User.findByIdAndUpdate(teacher.user, userUpdate);
     }
 
     res.status(200).json({
@@ -275,7 +288,7 @@ export const updateTeacher = async (req, res) => {
       teacher: updatedTeacher,
     });
   } catch (error) {
-    console.error('Update teacher error:', error);
+    console.error('Update teacher error:', error.message);
     res.status(500).json({
       success: false,
       message: error.message,
@@ -296,15 +309,35 @@ export const deleteTeacher = async (req, res) => {
       });
     }
 
+    const user = await User.findById(teacher.user).select('avatarPublicId');
+
+    // Release academic assignments so no class/subject points at a deleted teacher
+    await Promise.all([
+      Class.updateMany({ classTeacher: teacher._id }, { $unset: { classTeacher: '' } }),
+      Class.updateMany(
+        { 'subjects.teacher': teacher._id },
+        { $set: { 'subjects.$[s].teacher': null } },
+        { arrayFilters: [{ 's.teacher': teacher._id }] }
+      ),
+      Subject.updateMany({ teachers: teacher._id }, { $pull: { teachers: teacher._id } }),
+      Department.updateMany({ teachers: teacher._id }, { $pull: { teachers: teacher._id } }),
+    ]);
+
     await User.findByIdAndDelete(teacher.user);
     await teacher.deleteOne();
+
+    if (user?.avatarPublicId) {
+      deleteFromCloudinary(user.avatarPublicId).catch((e) =>
+        console.error('Teacher avatar cleanup failed:', e.message)
+      );
+    }
 
     res.status(200).json({
       success: true,
       message: 'Teacher deleted successfully',
     });
   } catch (error) {
-    console.error('Delete teacher error:', error);
+    console.error('Delete teacher error:', error.message);
     res.status(500).json({
       success: false,
       message: error.message,

@@ -545,6 +545,58 @@ export const sendPasswordResetEmail = async (user, resetToken) => {
 };
 
 // ============================================
+// TEACHER INVITATION EMAIL (set-password link, no password in email)
+// ============================================
+
+export const sendTeacherInviteEmail = async (user, resetToken, details = {}) => {
+    if (!user?.name || !user?.email) {
+        throw new Error('User name and email are required');
+    }
+    if (!resetToken) {
+        throw new Error('Invitation token is required');
+    }
+
+    const name = escapeHtml(user.name);
+    const email = escapeHtml(user.email);
+    const teacherId = escapeHtml(details.teacherId || '');
+    const frontendUrl = (
+        process.env.FRONTEND_URL || 'http://localhost:5173'
+    ).replace(/\/+$/, '');
+    const setupUrl = `${frontendUrl}/reset-password/${encodeURIComponent(resetToken)}`;
+
+    const html = `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+        <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; margin: 0; padding: 20px;">
+            <div style="max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
+                <div style="background: #4f46e5; color: #fff; padding: 20px; text-align: center;">
+                    <h2 style="margin: 0;">Welcome to the Faculty Portal</h2>
+                </div>
+                <div style="padding: 25px; background: #f8fafc;">
+                    <p>Hello <strong>${name}</strong>,</p>
+                    <p>Your teacher account has been created.${teacherId ? ` Your Teacher ID is <strong>${teacherId}</strong>.` : ''}</p>
+                    <p><strong>Login email:</strong> ${email}</p>
+                    <p>For your security, no password is included in this email. Please set your own password using the button below.</p>
+                    <p style="text-align: center; margin: 28px 0;">
+                        <a href="${setupUrl}" style="background: #4f46e5; color: #fff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold;">Set My Password</a>
+                    </p>
+                    <p style="font-size: 12px; color: #666;">This link expires in 72 hours. If the button does not work, copy this address into your browser:<br>${escapeHtml(setupUrl)}</p>
+                </div>
+            </div>
+        </body>
+        </html>
+    `;
+
+    return sendEmail({
+        to: user.email,
+        subject: 'Your teacher account is ready - set your password',
+        html,
+        text: `Hello ${user.name}, your teacher account has been created. Set your password here (valid for 72 hours): ${setupUrl}`,
+    });
+};
+
+// ============================================
 // DEFAULT EXPORT
 // ============================================
 
@@ -554,4 +606,5 @@ export default {
     sendWelcomeEmail,
     sendFeeReminder,
     sendPasswordResetEmail,
+    sendTeacherInviteEmail,
 };

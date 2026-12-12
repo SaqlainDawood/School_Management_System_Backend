@@ -106,3 +106,44 @@ export const hasValidImageSignature = (buffer) => {
 };
 
 export default upload;
+
+// ============================================
+// TEACHER PROFESSIONAL DOCUMENTS (one file per request)
+// Vercel serverless caps request bodies at ~4.5 MB, so each
+// document is uploaded in its own request and limited to 4 MB.
+// ============================================
+export const DOCUMENT_ALLOWED_TYPES = [
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+];
+export const DOCUMENT_MAX_BYTES = 4 * 1024 * 1024;
+
+const documentUpload = multer({
+  storage,
+  limits: { fileSize: DOCUMENT_MAX_BYTES, files: 1 },
+  fileFilter: (req, file, cb) => {
+    if (DOCUMENT_ALLOWED_TYPES.includes(file.mimetype)) return cb(null, true);
+    const err = new Error('Only PDF, JPG, PNG or DOCX files are allowed');
+    err.code = 'INVALID_DOCUMENT_TYPE';
+    return cb(err);
+  },
+});
+
+export const uploadDocumentSingle = (fieldName = 'document') =>
+  documentUpload.single(fieldName);
+
+/** Check real file signature (magic bytes) against the claimed MIME type. */
+export const hasValidDocumentSignature = (buffer, mimetype) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
+  if (mimetype === 'application/pdf') return buffer.toString('ascii', 0, 4) === '%PDF';
+  if (mimetype === 'image/jpeg') return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  if (mimetype === 'image/png') {
+    return buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  }
+  if (mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+    return buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04;
+  }
+  return false;
+};

@@ -10,6 +10,14 @@ import {
 } from '../controllers/teacherController.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { validate, teacherValidation, idParam } from '../middleware/validation.js';
+import { uploadAvatarSingle, uploadDocumentSingle } from '../config/multer.js';
+import {
+  getRegistrationMeta,
+  checkTeacherRegistration,
+  registerTeacher,
+  uploadTeacherDocument,
+  resendTeacherInvite,
+} from '../controllers/teacherRegistrationController.js';
 
 const router = express.Router();
 
@@ -25,6 +33,40 @@ router.get('/dashboard', authorize('teacher'), getTeacherDashboard);
 
 // Teacher classes (for logged-in teacher)
 router.get('/classes', authorize('teacher'), getTeacherClasses);
+
+// ============================================
+// TEACHER REGISTRATION WIZARD
+// (multipart: fields + required `avatar` image)
+// ============================================
+const handleAvatarUpload = (req, res, next) => {
+  uploadAvatarSingle('avatar')(req, res, (err) => {
+    if (!err) return next();
+    const message =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'Photo must be 5 MB or smaller'
+        : err.code === 'LIMIT_UNEXPECTED_FILE'
+        ? 'Unexpected file field. Use "avatar".'
+        : err.message || 'Invalid upload';
+    return res.status(400).json({ success: false, message, errors: { avatar: message } });
+  });
+};
+
+const handleDocumentUpload = (req, res, next) => {
+  uploadDocumentSingle('document')(req, res, (err) => {
+    if (!err) return next();
+    const message =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'Each document must be 4 MB or smaller'
+        : err.code === 'LIMIT_UNEXPECTED_FILE'
+        ? 'Unexpected file field. Use "document".'
+        : err.message || 'Invalid upload';
+    return res.status(400).json({ success: false, message });
+  });
+};
+
+router.get('/register/meta', authorize('admin', 'superadmin'), getRegistrationMeta);
+router.get('/register/check', authorize('admin', 'superadmin'), checkTeacherRegistration);
+router.post('/register', authorize('admin', 'superadmin'), handleAvatarUpload, registerTeacher);
 
 // ============================================
 // MAIN CRUD ROUTES
@@ -50,6 +92,21 @@ router
   )
   .put(validate(idParam), authorize('admin', 'superadmin'), updateTeacher)
   .delete(validate(idParam), authorize('admin', 'superadmin'), deleteTeacher);
+
+// Professional documents + invitation (admin only)
+router.post(
+  '/:id/documents',
+  validate(idParam),
+  authorize('admin', 'superadmin'),
+  handleDocumentUpload,
+  uploadTeacherDocument
+);
+router.post(
+  '/:id/resend-invite',
+  validate(idParam),
+  authorize('admin', 'superadmin'),
+  resendTeacherInvite
+);
 
 // Get teacher's classes by ID (for admin viewing)
 router.get(
