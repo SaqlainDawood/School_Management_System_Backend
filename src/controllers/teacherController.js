@@ -350,8 +350,13 @@ export const deleteTeacher = async (req, res) => {
 // ============================================
 export const getTeacherClasses = async (req, res) => {
   try {
-    // Get teacher from user id
-    const teacher = await Teacher.findOne({ user: req.user.id });
+    // Teachers always see their own classes. Admins may look up a teacher by :id.
+    let teacher;
+    if (req.user.role === 'teacher') {
+      teacher = await Teacher.findOne({ user: req.user.id });
+    } else if (req.params.id && mongoose.Types.ObjectId.isValid(req.params.id)) {
+      teacher = await Teacher.findById(req.params.id);
+    }
 
     if (!teacher) {
       return res.status(404).json({
@@ -360,20 +365,80 @@ export const getTeacherClasses = async (req, res) => {
       });
     }
 
-    const classes = await Class.find({ classTeacher: teacher._id })
-      .populate({
-        path: 'students',
-        populate: {
-          path: 'user',
-          select: 'name',
-        },
-      })
+    const tid = teacher._id;
+    const tidStr = String(tid);
+
+    // Every way a teacher can be attached to a class. $or de-duplicates by
+    // document, so a class matched through several relationships appears once.
+    const classes = await Class.find({
+      $or: [
+        { classTeacher: tid },
+        { 'subjects.teacher': tid },
+        { _id: { $in: teacher.classes || [] } },
+      ],
+      status: { $ne: 'archived' },
+    })
       .populate('subjects.subject', 'name code')
-      .populate('subjects.teacher', 'name');
+      .populate({ path: 'sections', select: 'name' })
+      .sort({ name: 1 })
+      .lean();
+
+    const result = await Promise.all(
+      classes.map(async (c) => {
+        const isClassTeacher = String(c.classTeacher || '') === tidStr;
+        const mySubjects = (c.subjects || [])
+          .filter((e) => e.subject && String(e.teacher || '') === tidStr)
+          .map((e) => ({
+            _id: e.subject._id,
+            name: e.subject.name,
+            code: e.subject.code,
+            periodsPerWeek: e.period?.perWeek ?? null,
+            periodDuration: e.period?.duration ?? null,
+          }));
+
+        // Student rosters are limited to classes where the teacher teaches
+        const students = await Student.find({ class: c._id })
+          .select('studentId rollNumber section user')
+          .populate('user', 'name avatar')
+          .sort({ rollNumber: 1 })
+          .lean();
+
+        const periodsPerWeek = mySubjects.reduce((sum, s) => sum + (s.periodsPerWeek || 0), 0);
+
+        return {
+          _id: c._id,
+          name: c.name,
+          code: c.code,
+          academicYear: c.academicYear,
+          roomNumber: c.roomNumber || '',
+          building: c.building || '',
+          capacity: c.capacity,
+          sections: (c.sections || []).map((s) => ({ _id: s._id, name: s.name })),
+          isClassTeacher,
+          role: isClassTeacher
+            ? mySubjects.length > 0
+              ? 'Class Teacher & Subject Teacher'
+              : 'Class Teacher'
+            : 'Subject Teacher',
+          mySubjects,
+          studentCount: students.length,
+          students: students.map((s) => ({
+            _id: s._id,
+            studentId: s.studentId,
+            rollNumber: s.rollNumber,
+            section: s.section || '',
+            name: s.user?.name || 'Student',
+            avatar: s.user?.avatar || '',
+          })),
+          workload: { subjects: mySubjects.length, periodsPerWeek },
+        };
+      })
+    );
 
     res.status(200).json({
       success: true,
-      classes,
+      count: result.length,
+      classes: result,
     });
   } catch (error) {
     console.error('❌ Get teacher classes error:', error);

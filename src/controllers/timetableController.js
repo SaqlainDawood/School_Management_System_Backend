@@ -74,6 +74,42 @@ const validatePeriods = (periods) => {
   return null;
 };
 
+// Every period must use a subject the class actually offers, taught by a
+// teacher who is assigned to that class-subject (Class.subjects is the source
+// of truth; Teacher.classes + Teacher.subjects is accepted for older records).
+const validateTeacherAssignments = async (classId, periods) => {
+  const cls = await Class.findById(classId).select('name subjects').lean();
+  if (!cls) return 'Selected class was not found';
+
+  const teacherIds = [...new Set(periods.map((p) => idOf(p.teacher)))];
+  const teachers = await Teacher.find({ _id: { $in: teacherIds } })
+    .select('classes subjects')
+    .populate({ path: 'user', select: 'name' })
+    .lean();
+  const teacherMap = new Map(teachers.map((t) => [idOf(t), t]));
+
+  for (const p of periods) {
+    const subjectId = idOf(p.subject);
+    const teacher = teacherMap.get(idOf(p.teacher));
+    if (!teacher) return `Teacher for period ${p.periodNumber} was not found`;
+
+    const entry = (cls.subjects || []).find((e) => idOf(e.subject) === subjectId);
+    if (!entry && (cls.subjects || []).length > 0) {
+      return `Period ${p.periodNumber}: the selected subject is not offered in ${cls.name}`;
+    }
+
+    const assignedHere = entry && idOf(entry.teacher) === idOf(teacher);
+    const legacyAssigned =
+      (teacher.classes || []).map(String).includes(String(classId)) &&
+      (teacher.subjects || []).map(String).includes(subjectId);
+    if (!assignedHere && !legacyAssigned) {
+      const name = teacher.user?.name || 'The selected teacher';
+      return `Period ${p.periodNumber}: ${name} is not assigned to teach this subject in ${cls.name}. Assign them from the teacher's Academic Assignments first.`;
+    }
+  }
+  return null;
+};
+
 // Checks the saved timetables for clashes. Returns an error message or null.
 //  - duplicate: same class + section + day + academic year already has a timetable
 //  - class clash: the class already has a lesson in that slot
@@ -193,6 +229,11 @@ export const createTimetable = async (req, res) => {
     const periodError = validatePeriods(periods);
     if (periodError) {
       return res.status(400).json({ success: false, message: periodError });
+    }
+
+    const assignmentError = await validateTeacherAssignments(classId, periods);
+    if (assignmentError) {
+      return res.status(400).json({ success: false, message: assignmentError });
     }
 
     const conflict = await findScheduleConflict({
@@ -344,6 +385,13 @@ export const updateTimetable = async (req, res) => {
       const periodError = validatePeriods(merged.periods);
       if (periodError) {
         return res.status(400).json({ success: false, message: periodError });
+      }
+
+      if (req.body.periods || req.body.class) {
+        const assignmentError = await validateTeacherAssignments(merged.classId, merged.periods);
+        if (assignmentError) {
+          return res.status(400).json({ success: false, message: assignmentError });
+        }
       }
 
       const conflict = await findScheduleConflict({

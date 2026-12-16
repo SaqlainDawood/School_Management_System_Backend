@@ -12,6 +12,12 @@ import { protect, authorize } from '../middleware/auth.js';
 import { validate, teacherValidation, idParam } from '../middleware/validation.js';
 import { uploadAvatarSingle, uploadDocumentSingle } from '../config/multer.js';
 import {
+  getAssignmentOptions,
+  getTeacherProfile,
+  updateTeacherFull,
+  deleteTeacherDocument,
+} from '../controllers/teacherProfileController.js';
+import {
   getRegistrationMeta,
   checkTeacherRegistration,
   registerTeacher,
@@ -64,6 +70,7 @@ const handleDocumentUpload = (req, res, next) => {
   });
 };
 
+router.get('/assignment-options', authorize('admin', 'superadmin'), getAssignmentOptions);
 router.get('/register/meta', authorize('admin', 'superadmin'), getRegistrationMeta);
 router.get('/register/check', authorize('admin', 'superadmin'), checkTeacherRegistration);
 router.post('/register', authorize('admin', 'superadmin'), handleAvatarUpload, registerTeacher);
@@ -92,6 +99,26 @@ router
   )
   .put(validate(idParam), authorize('admin', 'superadmin'), updateTeacher)
   .delete(validate(idParam), authorize('admin', 'superadmin'), deleteTeacher);
+
+// Full profile (admin: everything; teacher: own profile only) and full update
+router.get(
+  '/:id/profile',
+  validate(idParam),
+  authorize('admin', 'superadmin', 'coordinator', 'teacher'),
+  getTeacherProfile
+);
+router.put(
+  '/:id/full',
+  validate(idParam),
+  authorize('admin', 'superadmin'),
+  handleAvatarUpload,
+  updateTeacherFull
+);
+router.delete(
+  '/:id/documents/:docId',
+  authorize('admin', 'superadmin'),
+  deleteTeacherDocument
+);
 
 // Professional documents + invitation (admin only)
 router.post(

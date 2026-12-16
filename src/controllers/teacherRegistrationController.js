@@ -12,18 +12,18 @@ import {
   issueInvite,
 } from '../utils/teacherHelpers.js';
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_RE = /^\+?[\d\s-]{10,15}$/;
-const TEACHER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{1,29}$/;
+export const TEACHER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{1,29}$/;
 const TEACHER_STATUSES = ['active', 'inactive', 'on_leave', 'terminated'];
 const GENDERS = ['male', 'female', 'other'];
 export const DOCUMENT_TYPES = ['cv', 'certificate', 'professional_certification', 'experience_letter', 'other'];
 const MAX_DOCUMENTS = 10;
 
-const isObjectId = (v) =>
+export const isObjectId = (v) =>
   typeof v === 'string' && /^[a-f\d]{24}$/i.test(v) && mongoose.Types.ObjectId.isValid(v);
 
-const unique = (arr) => [...new Set(arr)];
+export const unique = (arr) => [...new Set(arr)];
 
 const parseDate = (value) => {
   if (!value) return null;
@@ -34,7 +34,7 @@ const parseDate = (value) => {
 // ============================================
 // PAYLOAD PARSING / VALIDATION
 // ============================================
-const parseRegistrationBody = (body = {}) => {
+export const parseRegistrationBody = (body = {}) => {
   const errors = {};
 
   const d = {
@@ -181,7 +181,7 @@ const parseRegistrationBody = (body = {}) => {
   return { errors, data: d };
 };
 
-const buildQualification = (d) => {
+export const buildQualification = (d) => {
   let q = d.qualificationLevel;
   if (d.degreeName) q += ` - ${d.degreeName}`;
   if (d.institution) q += `, ${d.institution}`;
@@ -189,7 +189,7 @@ const buildQualification = (d) => {
   return q;
 };
 
-const buildExperienceDetails = (d) => {
+export const buildExperienceDetails = (d) => {
   const parts = [];
   if (d.previousInstitution) parts.push(`Previous institution: ${d.previousInstitution}`);
   if (d.experienceDetails) parts.push(d.experienceDetails);
@@ -199,7 +199,7 @@ const buildExperienceDetails = (d) => {
 // ============================================
 // ASSIGNMENT RESOLUTION (shared by /check and /register)
 // ============================================
-const resolveAssignments = async (data) => {
+export const resolveAssignments = async (data, { excludeTeacherId = '' } = {}) => {
   const { pairs, classTeacherClassId } = data;
   const classIds = unique([...pairs.map((p) => p.classId), ...(classTeacherClassId ? [classTeacherClassId] : [])]);
   const subjectIds = unique(pairs.map((p) => p.subjectId));
@@ -214,7 +214,7 @@ const resolveAssignments = async (data) => {
       .populate({ path: 'subjects.teacher', populate: { path: 'user', select: 'name' } })
       .populate({ path: 'classTeacher', populate: { path: 'user', select: 'name' } })
       .lean(),
-    Subject.find({ _id: { $in: subjectIds } }).select('name code isActive').lean(),
+    Subject.find({ _id: { $in: subjectIds } }).select('name code isActive classes').lean(),
   ]);
 
   const classMap = new Map(classes.map((c) => [String(c._id), c]));
@@ -235,12 +235,31 @@ const resolveAssignments = async (data) => {
     }
   }
 
+  // A subject may only be assigned in a class that actually offers it.
+  // Class.subjects is the source of truth; Subject.classes is accepted as a
+  // fallback for older records (the write step below then repairs Class.subjects).
+  for (const p of pairs) {
+    const c = classMap.get(p.classId);
+    const s = subjectMap.get(p.subjectId);
+    const inClass = (c.subjects || []).some((e) => String(e.subject?._id || e.subject) === p.subjectId);
+    const inSubject = (s.classes || []).map(String).includes(p.classId);
+    if (!inClass && !inSubject) {
+      return {
+        error: {
+          status: 400,
+          field: 'assignments',
+          message: `"${s.name}" is not offered in "${c.name}". Add it to the class first.`,
+        },
+      };
+    }
+  }
+
   const conflicts = [];
   for (const p of pairs) {
     const c = classMap.get(p.classId);
     const entry = (c.subjects || []).find((e) => String(e.subject?._id || e.subject) === p.subjectId);
     const existing = entry?.teacher;
-    if (existing) {
+    if (existing && String(existing._id || existing) !== String(excludeTeacherId)) {
       conflicts.push({
         classId: p.classId,
         className: c.name,
@@ -254,7 +273,7 @@ const resolveAssignments = async (data) => {
   let classTeacherConflict = null;
   if (classTeacherClassId) {
     const c = classMap.get(classTeacherClassId);
-    if (c.classTeacher) {
+    if (c.classTeacher && String(c.classTeacher._id || c.classTeacher) !== String(excludeTeacherId)) {
       classTeacherConflict = {
         classId: classTeacherClassId,
         className: c.name,
@@ -294,11 +313,19 @@ export const checkTeacherRegistration = async (req, res) => {
     const teacherId = str(req.query.teacherId);
     const departmentId = str(req.query.departmentId);
 
+    // When editing an existing teacher, that teacher's own email / ID / assignments are not conflicts
+    const excludeTeacherId = isObjectId(str(req.query.excludeTeacherId)) ? str(req.query.excludeTeacherId) : '';
+    let excludeUserId = null;
+    if (excludeTeacherId) {
+      const self = await Teacher.findById(excludeTeacherId).select('user').lean();
+      excludeUserId = self?.user || null;
+    }
+
     if (email) {
       if (!EMAIL_RE.test(email)) {
         return res.status(400).json({ success: false, field: 'email', message: 'A valid email is required' });
       }
-      if (await User.exists({ email })) {
+      if (await User.exists({ email, ...(excludeUserId ? { _id: { $ne: excludeUserId } } : {}) })) {
         return res.status(409).json({ success: false, field: 'email', message: `Email "${email}" is already registered` });
       }
     }
@@ -307,7 +334,7 @@ export const checkTeacherRegistration = async (req, res) => {
       if (!TEACHER_ID_RE.test(teacherId)) {
         return res.status(400).json({ success: false, field: 'teacherId', message: 'Invalid Teacher ID format' });
       }
-      if (await Teacher.exists({ teacherId })) {
+      if (await Teacher.exists({ teacherId, ...(excludeTeacherId ? { _id: { $ne: excludeTeacherId } } : {}) })) {
         return res.status(409).json({ success: false, field: 'teacherId', message: `Teacher ID "${teacherId}" already exists` });
       }
     }
@@ -336,7 +363,7 @@ export const checkTeacherRegistration = async (req, res) => {
           message: errors.assignments || errors.classTeacherClassId,
         });
       }
-      const resolved = await resolveAssignments(data);
+      const resolved = await resolveAssignments(data, { excludeTeacherId });
       if (resolved.error) {
         return res.status(resolved.error.status).json({
           success: false,
