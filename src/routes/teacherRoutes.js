@@ -5,6 +5,7 @@ import {
   createTeacher,
   updateTeacher,
   deleteTeacher,
+  bulkDeleteTeachers,
   getTeacherClasses,
   getTeacherDashboard,
 } from '../controllers/teacherController.js';
@@ -47,12 +48,18 @@ router.get('/classes', authorize('teacher'), getTeacherClasses);
 const handleAvatarUpload = (req, res, next) => {
   uploadAvatarSingle('avatar')(req, res, (err) => {
     if (!err) return next();
+    // Only real file problems belong to the photo field. A broken request body
+    // must not be reported (and highlighted) as a photo error.
+    if (!['LIMIT_FILE_SIZE', 'LIMIT_UNEXPECTED_FILE', 'INVALID_IMAGE_TYPE'].includes(err.code)) {
+      console.error('Teacher form upload error:', err.message);
+      return res.status(400).json({ success: false, message: 'The form could not be read by the server. Please try again.' });
+    }
     const message =
       err.code === 'LIMIT_FILE_SIZE'
         ? 'Photo must be 5 MB or smaller'
         : err.code === 'LIMIT_UNEXPECTED_FILE'
         ? 'Unexpected file field. Use "avatar".'
-        : err.message || 'Invalid upload';
+        : err.message;
     return res.status(400).json({ success: false, message, errors: { avatar: message } });
   });
 };
@@ -70,6 +77,7 @@ const handleDocumentUpload = (req, res, next) => {
   });
 };
 
+router.post('/bulk-delete', authorize('admin', 'superadmin'), bulkDeleteTeachers);
 router.get('/assignment-options', authorize('admin', 'superadmin'), getAssignmentOptions);
 router.get('/register/meta', authorize('admin', 'superadmin'), getRegistrationMeta);
 router.get('/register/check', authorize('admin', 'superadmin'), checkTeacherRegistration);

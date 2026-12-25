@@ -5,6 +5,7 @@ import {
   createStudent,
   updateStudent,
   deleteStudent,
+  bulkDeleteStudents,
   getStudentAttendance,
   getStudentResults,
   getStudentFees,
@@ -54,6 +55,8 @@ router.post(
   handleAvatarUpload,
   enrollStudent
 );
+
+router.post('/bulk-delete', authorize('admin', 'superadmin'), bulkDeleteStudents);
 
 // ============================================
 // MAIN CRUD ROUTES

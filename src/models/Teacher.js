@@ -94,7 +94,7 @@ const teacherSchema = new mongoose.Schema(
           name: String,
           url: String,
           publicId: String,
-          type: String,
+          type: { type: String }, // a bare `type: String` turns the whole entry into a string
           uploadDate: Date,
         },
       ],

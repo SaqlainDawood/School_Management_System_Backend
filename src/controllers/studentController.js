@@ -11,23 +11,27 @@ import { uploadToCloudinary, deleteFromCloudinary } from '../config/cloudinary.j
 import { hasValidImageSignature } from '../config/multer.js';
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
+import Parent from '../models/Parent.js';
+import { parseBulkIds, runAtomic } from '../utils/bulkDelete.js';
 
 // ============================================
 // GET ALL STUDENTS
 // ============================================
 export const getStudents = async (req, res) => {
   try {
-    const { class: classId, section, status, search } = req.query;
+    const { class: classId, section, status, gender, search } = req.query;
 
     const query = {};
     if (classId) query.class = classId;
     if (section) query.section = section;
     if (status) query.status = status;
+    if (gender) query.gender = gender;
     if (search) {
-      query.$or = [
-        { studentId: { $regex: search, $options: 'i' } },
-        { rollNumber: { $regex: search, $options: 'i' } },
-      ];
+      const rx = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const users = await User.find({ role: 'student', $or: [{ name: rx }, { email: rx }] })
+        .select('_id')
+        .lean();
+      query.$or = [{ studentId: rx }, { rollNumber: rx }, { user: { $in: users.map((u) => u._id) } }];
     }
 
     const page = parseInt(req.query.page) || 1;
@@ -708,6 +712,23 @@ export const updateStudent = async (req, res) => {
       });
     }
 
+    // The edit form sends the address as one line of text, but the model stores
+    // { permanent, current }. Never overwrite that structure with a string.
+    if (typeof updateData.address === 'string') {
+      const text = updateData.address.trim();
+      const previous = student.toObject().address;
+      const format = (a) => [a?.street, a?.city, a?.state, a?.zipCode, a?.country].filter(Boolean).join(', ');
+      const previousText =
+        typeof previous === 'string' ? previous : format(previous?.current) || format(previous?.permanent);
+
+      if (text === previousText) {
+        delete updateData.address;
+      } else {
+        const permanent = previous?.permanent && format(previous.permanent) ? previous.permanent : { street: text };
+        updateData.address = text ? { permanent, current: { street: text } } : { permanent: {}, current: {} };
+      }
+    }
+
     const updatedStudent = await Student.findByIdAndUpdate(
       req.params.id,
       updateData,
@@ -764,6 +785,53 @@ export const deleteStudent = async (req, res) => {
       success: false,
       message: error.message,
     });
+  }
+};
+
+// ============================================
+// POST /api/students/bulk-delete   { ids: [studentObjectId] }
+// Attendance, result and fee history is kept, as with single deletion.
+// ============================================
+export const bulkDeleteStudents = async (req, res) => {
+  const { ids, error } = parseBulkIds(req.body?.ids);
+  if (error) return res.status(400).json({ success: false, message: error });
+
+  try {
+    const { deletedIds, avatarIds } = await runAtomic(async (session) => {
+      const students = await Student.find({ _id: { $in: ids } }).select('user').session(session).lean();
+      if (students.length === 0) return { deletedIds: [], avatarIds: [] };
+
+      const studentIds = students.map((s) => s._id);
+      const userIds = students.map((s) => s.user).filter(Boolean);
+      const users = await User.find({ _id: { $in: userIds } }).select('avatarPublicId').session(session).lean();
+
+      // Sequential on purpose: one session cannot run operations in parallel
+      await Class.updateMany({ students: { $in: studentIds } }, { $pull: { students: { $in: studentIds } } }, { session });
+      await Section.updateMany({ students: { $in: studentIds } }, { $pull: { students: { $in: studentIds } } }, { session });
+      await Parent.updateMany({ children: { $in: studentIds } }, { $pull: { children: { $in: studentIds } } }, { session });
+      await User.deleteMany({ _id: { $in: userIds } }, { session });
+      await Student.deleteMany({ _id: { $in: studentIds } }, { session });
+
+      return { deletedIds: studentIds.map(String), avatarIds: users.map((u) => u.avatarPublicId).filter(Boolean) };
+    });
+
+    if (deletedIds.length === 0) {
+      return res.status(404).json({ success: false, message: 'None of the selected students exist any more' });
+    }
+
+    const cleanup = await Promise.allSettled(avatarIds.map((publicId) => deleteFromCloudinary(publicId)));
+    cleanup.filter((r) => r.status === 'rejected').forEach((r) => console.error('Student avatar cleanup failed:', r.reason?.message));
+
+    res.status(200).json({
+      success: true,
+      message: `${deletedIds.length} student${deletedIds.length === 1 ? '' : 's'} deleted successfully`,
+      deletedCount: deletedIds.length,
+      deletedIds,
+      notFoundIds: ids.filter((id) => !deletedIds.includes(id)),
+    });
+  } catch (err) {
+    console.error('Bulk delete students error:', err.message);
+    res.status(500).json({ success: false, message: 'Bulk deletion failed. Refresh the list and try again.' });
   }
 };
 

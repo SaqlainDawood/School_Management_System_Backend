@@ -14,6 +14,7 @@ import {
   normalizeAddress,
 } from '../utils/teacherHelpers.js';
 import mongoose from 'mongoose';
+import { parseBulkIds, runAtomic } from '../utils/bulkDelete.js';
 
 const isPrivileged = (user) => ['admin', 'superadmin'].includes(user?.role);
 
@@ -342,6 +343,59 @@ export const deleteTeacher = async (req, res) => {
       success: false,
       message: error.message,
     });
+  }
+};
+
+// ============================================
+// POST /api/teachers/bulk-delete   { ids: [teacherObjectId] }
+// Same clean-up as deleteTeacher, for many teachers at once.
+// ============================================
+export const bulkDeleteTeachers = async (req, res) => {
+  const { ids, error } = parseBulkIds(req.body?.ids);
+  if (error) return res.status(400).json({ success: false, message: error });
+
+  try {
+    const { deletedIds, avatarIds } = await runAtomic(async (session) => {
+      const teachers = await Teacher.find({ _id: { $in: ids } }).select('user').session(session).lean();
+      if (teachers.length === 0) return { deletedIds: [], avatarIds: [] };
+
+      const teacherIds = teachers.map((t) => t._id);
+      const userIds = teachers.map((t) => t.user).filter(Boolean);
+      const users = await User.find({ _id: { $in: userIds } }).select('avatarPublicId').session(session).lean();
+
+      // Sequential on purpose: one session cannot run operations in parallel
+      await Class.updateMany({ classTeacher: { $in: teacherIds } }, { $unset: { classTeacher: '' } }, { session });
+      await Class.updateMany(
+        { 'subjects.teacher': { $in: teacherIds } },
+        { $set: { 'subjects.$[s].teacher': null } },
+        { arrayFilters: [{ 's.teacher': { $in: teacherIds } }], session }
+      );
+      await Subject.updateMany({ teachers: { $in: teacherIds } }, { $pull: { teachers: { $in: teacherIds } } }, { session });
+      await Department.updateMany({ teachers: { $in: teacherIds } }, { $pull: { teachers: { $in: teacherIds } } }, { session });
+      await User.deleteMany({ _id: { $in: userIds } }, { session });
+      await Teacher.deleteMany({ _id: { $in: teacherIds } }, { session });
+
+      return { deletedIds: teacherIds.map(String), avatarIds: users.map((u) => u.avatarPublicId).filter(Boolean) };
+    });
+
+    if (deletedIds.length === 0) {
+      return res.status(404).json({ success: false, message: 'None of the selected teachers exist any more' });
+    }
+
+    // Cloud files are removed only after the database work has succeeded
+    const cleanup = await Promise.allSettled(avatarIds.map((publicId) => deleteFromCloudinary(publicId)));
+    cleanup.filter((r) => r.status === 'rejected').forEach((r) => console.error('Teacher avatar cleanup failed:', r.reason?.message));
+
+    res.status(200).json({
+      success: true,
+      message: `${deletedIds.length} teacher${deletedIds.length === 1 ? '' : 's'} deleted successfully`,
+      deletedCount: deletedIds.length,
+      deletedIds,
+      notFoundIds: ids.filter((id) => !deletedIds.includes(id)),
+    });
+  } catch (err) {
+    console.error('Bulk delete teachers error:', err.message);
+    res.status(500).json({ success: false, message: 'Bulk deletion failed. Refresh the list and try again.' });
   }
 };
 

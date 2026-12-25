@@ -190,6 +190,7 @@ const MULTER_ONLY_PATHS = [
   /^\/api\/students\/enroll/,
   /^\/api\/teachers\/register$/,
   /^\/api\/teachers\/[a-f\d]{24}\/documents$/i,
+  /^\/api\/teachers\/[a-f\d]{24}\/full\/?$/i,
 ];
 app.use((req, res, next) => {
   if (MULTER_ONLY_PATHS.some((re) => re.test(req.path))) {
