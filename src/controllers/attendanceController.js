@@ -6,7 +6,7 @@ import Class from '../models/Class.js';
 import Teacher from '../models/Teacher.js';
 import Timetable from '../models/Timetable.js';
 import Parent from '../models/Parent.js';
-
+      
 // ============================================
 // CONSTANTS & HELPERS
 // ============================================
@@ -280,6 +280,8 @@ export const getSubjectSummary = async (req, res) => {
       student: { _id: student._id, studentId: student.studentId, name: studentName(student) },
       class: cls ? { _id: cls._id, name: cls.name, code: cls.code, academicYear: cls.academicYear } : null,
       courses,
+      overall: computeStats(records.filter((r) => !allowedSubjects || allowedSubjects.includes(idOf(r.subject)))),
+      profile: await Student.findById(student._id).select('rollNumber section').populate('section', 'name').lean(),
       formula: PERCENTAGE_FORMULA,
     });
   } catch (error) {
@@ -365,10 +367,13 @@ export const getSubjectDetails = async (req, res) => {
 // ============================================
 export const getMySessions = async (req, res) => {
   try {
-    const teacher = await getTeacher(req);
-    if (!teacher) return fail(res, 404, 'Teacher profile not found. Please contact administrator.');
+    const isAdmin = ['admin', 'superadmin'].includes(req.user.role);
+    const teacher = isAdmin ? null : await getTeacher(req);
+    if (!isAdmin && !teacher) return fail(res, 404, 'Teacher profile not found. Please contact administrator.');
+    const own = (e) => isAdmin || idOf(e.teacher) === String(teacher._id);
 
-    const classes = await Class.find({ 'subjects.teacher': teacher._id, status: { $ne: 'archived' } })
+    const classes = await Class.find(isAdmin ? { status: { $nin: ['archived', 'inactive'] } } : { 'subjects.teacher': teacher._id, status: { $ne: 'archived' } })
+      .populate({ path: 'subjects.teacher', select: 'user', populate: { path: 'user', select: 'name' } })
       .select('name code academicYear subjects')
       .populate('subjects.subject', 'name code')
       .sort({ name: 1 })
@@ -383,7 +388,7 @@ export const getMySessions = async (req, res) => {
     const assignments = [];
     classes.forEach((c) => {
       (c.subjects || [])
-        .filter((e) => e.subject && idOf(e.teacher) === String(teacher._id))
+        .filter((e) => e.subject && own(e))
         .forEach((e) =>
           assignments.push({
             classId: String(c._id),
@@ -393,18 +398,19 @@ export const getMySessions = async (req, res) => {
             subjectId: idOf(e.subject),
             subjectName: e.subject.name,
             subjectCode: e.subject.code || '',
+            teacherName: e.teacher?.user?.name || 'Not assigned',
             studentCount: countMap.get(String(c._id)) || 0,
           })
         );
     });
 
-    const timetables = await Timetable.find({ 'periods.teacher': teacher._id, isActive: true })
+    const timetables = await Timetable.find(isAdmin ? { isActive: true } : { 'periods.teacher': teacher._id, isActive: true })
       .select('class day periods semester academicYear')
       .lean();
     const periods = [];
     timetables.forEach((t) =>
       (t.periods || [])
-        .filter((p) => idOf(p.teacher) === String(teacher._id))
+        .filter(own)
         .forEach((p) =>
           periods.push({
             classId: idOf(t.class),
@@ -506,7 +512,8 @@ export const markSession = async (req, res) => {
 
     const day = toDay(b.date);
     if (!day) return fail(res, 400, 'A valid date is required');
-    if (day.getTime() > Date.now() + 24 * 60 * 60 * 1000) {
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: process.env.SCHOOL_TZ || 'Asia/Karachi' });
+    if (day.toISOString().slice(0, 10) > today) {
       return fail(res, 400, 'Attendance cannot be marked for a future date');
     }
 
@@ -530,6 +537,16 @@ export const markSession = async (req, res) => {
         if (b.period[key] && !TIME_RE.test(b.period[key])) return fail(res, 400, 'Times must be in HH:MM format');
       }
       period = { number, startTime: b.period.startTime || undefined, endTime: b.period.endTime || undefined };
+    }
+
+    // A teacher may only record their own timetabled lecture
+    if (auth.teacher) {
+      const weekday = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][day.getUTCDay()];
+      const tables = await Timetable.find({ class: classId, day: weekday, isActive: true }).select('periods').lean();
+      const lectures = tables.flatMap((t) => t.periods || []).filter((p) => idOf(p.subject) === subjectId);
+      if (lectures.length && !lectures.some((p) => p.periodNumber === period.number && idOf(p.teacher) === String(auth.teacher._id))) {
+        return fail(res, 403, 'Select one of your own timetabled lectures');
+      }
     }
 
     const records = Array.isArray(b.records) ? b.records : [];
@@ -854,6 +871,8 @@ export const updateAttendance = async (req, res) => {
 // Students without a record are returned with an empty `records` array and
 // `markStatus: 'not_marked'` - they are never reported as absent.
 // ============================================
+
+
 export const getClassAttendance = async (req, res) => {
   try {
     const { classId } = req.params;
