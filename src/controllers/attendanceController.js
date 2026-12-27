@@ -6,7 +6,18 @@ import Class from '../models/Class.js';
 import Teacher from '../models/Teacher.js';
 import Timetable from '../models/Timetable.js';
 import Parent from '../models/Parent.js';
-      
+import User from '../models/User.js';
+import {
+  parseDay,
+  isFutureDay,
+  schoolToday,
+  teacherManualAllowed,
+  yearStart,
+  yearFilter,
+  recordYear,
+  timetableLectures,
+} from '../utils/attendanceRules.js';
+
 // ============================================
 // CONSTANTS & HELPERS
 // ============================================
@@ -86,9 +97,16 @@ const levelOf = (pct) => (pct === null ? 'none' : pct >= 85 ? 'high' : pct >= 75
 
 const getTeacher = (req) => Teacher.findOne({ user: req.user.id }).select('_id classes subjects');
 
-/** Can this user record attendance for class + subject? Returns { ok, teacher }. */
+const isAdmin = (req) => ['admin', 'superadmin'].includes(req.user.role);
+const ACTIVE_CLASS = { status: { $nin: ['archived', 'inactive'] }, isActive: { $ne: false } };
+
+/**
+ * Can this user record attendance for class + subject? Returns { ok, teacher }.
+ * Class.subjects[].teacher is the only source of truth: the older flat lists on
+ * Teacher would combine any of their classes with any of their subjects.
+ */
 const canManageSubject = async (req, classId, subjectId) => {
-  if (['admin', 'superadmin'].includes(req.user.role)) return { ok: true, teacher: null };
+  if (isAdmin(req)) return { ok: true, teacher: null };
   if (req.user.role !== 'teacher') return { ok: false, teacher: null };
   const teacher = await getTeacher(req);
   if (!teacher) return { ok: false, teacher: null };
@@ -96,21 +114,29 @@ const canManageSubject = async (req, classId, subjectId) => {
     _id: classId,
     subjects: { $elemMatch: { subject: subjectId, teacher: teacher._id } },
   });
-  if (assigned) return { ok: true, teacher };
-  const legacy =
-    (teacher.classes || []).map(String).includes(String(classId)) &&
-    (teacher.subjects || []).map(String).includes(String(subjectId));
-  return { ok: legacy, teacher };
+  return { ok: Boolean(assigned), teacher };
 };
 
-/** Class ids a teacher is allowed to see attendance for. */
-const teacherClassIds = async (teacher) => {
+/**
+ * What a teacher may read: everything in a class they are class teacher of,
+ * otherwise only the class + subject pairs they teach.
+ */
+const teacherScope = async (teacher) => {
   const classes = await Class.find({
-    $or: [{ classTeacher: teacher._id }, { 'subjects.teacher': teacher._id }, { _id: { $in: teacher.classes || [] } }],
+    $or: [{ classTeacher: teacher._id }, { 'subjects.teacher': teacher._id }],
   })
-    .select('_id')
+    .select('_id classTeacher subjects')
     .lean();
-  return classes.map((c) => String(c._id));
+  const clauses = [];
+  classes.forEach((c) => {
+    if (idOf(c.classTeacher) === String(teacher._id)) clauses.push({ class: c._id });
+    else {
+      (c.subjects || [])
+        .filter((e) => idOf(e.teacher) === String(teacher._id))
+        .forEach((e) => clauses.push({ class: c._id, subject: e.subject }));
+    }
+  });
+  return { classIds: classes.map((c) => String(c._id)), clauses };
 };
 
 /**
@@ -178,7 +204,7 @@ export const getSemesters = async (req, res) => {
     } else if (role === 'teacher') {
       const teacher = await getTeacher(req);
       if (!teacher) return fail(res, 403, 'Teacher profile not found');
-      const ids = await teacherClassIds(teacher);
+      const { classIds: ids } = await teacherScope(teacher);
       match.class = { $in: ids.map((i) => new mongoose.Types.ObjectId(i)) };
       classScope.push(...ids);
     } else if (isId(str(req.query.classId))) {
@@ -218,23 +244,51 @@ export const getSemesters = async (req, res) => {
 };
 
 // ============================================
-// SEMESTER-WISE SUBJECT SUMMARY (the "course list")
-// GET /api/attendance/summary?studentId=&academicYear=&semester=
+// SUBJECT-WISE SUMMARY
+// GET /api/attendance/summary?studentId=&academicYear=
+// (`semester` is still accepted for older screens.)
 // ============================================
+const termClause = (req, classId, classYear) => {
+  const semester = str(req.query.semester);
+  const academicYear = str(req.query.academicYear);
+  if (semester) return termFilter(academicYear, semester);
+  return yearFilter(academicYear || classYear, classId);
+};
+
+const loadStudentClass = (classId) =>
+  classId
+    ? Class.findById(classId)
+        .select('name code academicYear subjects')
+        .populate('subjects.subject', 'name code isActive')
+        .populate({ path: 'subjects.teacher', select: 'teacherId', populate: { path: 'user', select: 'name' } })
+        .lean()
+    : null;
+
+/** Years the user can pick: the current one plus any with saved records. */
+const availableYears = (currentYear, records) => {
+  const years = new Map();
+  if (currentYear) years.set(yearStart(currentYear), currentYear);
+  records.forEach((r) => {
+    const label = recordYear(r);
+    if (label && !years.has(yearStart(label))) years.set(yearStart(label), label);
+  });
+  return [...years.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([, label]) => label);
+};
+
 export const getSubjectSummary = async (req, res) => {
   try {
     const access = await resolveStudentAccess(req, str(req.query.studentId));
     if (access.error) return fail(res, access.error.status, access.error.message);
     const { student, allowedSubjects } = access;
 
-    const filter = { student: student._id, ...termFilter(str(req.query.academicYear), str(req.query.semester)) };
-    const [records, cls] = await Promise.all([
-      Attendance.find(filter).select('subject status').lean(),
-      Class.findById(student.class)
-        .select('name code academicYear subjects')
-        .populate('subjects.subject', 'name code')
-        .populate({ path: 'subjects.teacher', select: 'teacherId', populate: { path: 'user', select: 'name' } })
+    const cls = await loadStudentClass(student.class);
+    const scope = allowedSubjects ? { subject: { $in: allowedSubjects } } : {};
+    const [records, history] = await Promise.all([
+      Attendance.find({ student: student._id, ...scope, ...termClause(req, student.class, cls?.academicYear) })
+        .select('subject status')
+        .populate('subject', 'name code')
         .lean(),
+      Attendance.find({ student: student._id }).select('academicYear semester').lean(),
     ]);
 
     const bySubject = new Map();
@@ -244,44 +298,51 @@ export const getSubjectSummary = async (req, res) => {
       bySubject.get(key).push(r);
     });
 
+    const currentYear = cls?.academicYear || '';
+    const requestedYear = str(req.query.academicYear) || currentYear;
+    const isCurrentYear = yearStart(requestedYear) === yearStart(currentYear);
+
     const courses = [];
+    const push = (subjectId, code, title, teacher, list) => {
+      const stats = computeStats(list);
+      courses.push({ subjectId, code, title, teacher, ...stats, level: levelOf(stats.percentage) });
+    };
     (cls?.subjects || []).forEach((e) => {
       if (!e.subject) return;
       const sid = idOf(e.subject);
       if (allowedSubjects && !allowedSubjects.includes(sid)) return;
-      const stats = computeStats(bySubject.get(sid) || []);
-      courses.push({
-        subjectId: sid,
-        code: e.subject.code || '',
-        title: e.subject.name,
-        teacher: e.teacher?.user?.name || 'Not assigned',
-        ...stats,
-        level: levelOf(stats.percentage),
-      });
+      const list = bySubject.get(sid) || [];
+      // Inactive subjects, and current subjects in a past year, only appear if they have history
+      if (list.length === 0 && (e.subject.isActive === false || !isCurrentYear)) return;
+      push(sid, e.subject.code || '', e.subject.name, e.teacher?.user?.name || 'Not assigned', list);
       bySubject.delete(sid);
     });
-
-    // Records whose subject is no longer on the class (or older records with no subject)
+    // Saved records for subjects that are no longer on the current class
     for (const [key, list] of bySubject.entries()) {
-      if (allowedSubjects) continue;
-      const stats = computeStats(list);
-      courses.push({
-        subjectId: key === 'none' ? null : key,
-        code: '-',
-        title: key === 'none' ? 'General attendance (no subject recorded)' : 'Other subject',
-        teacher: '-',
-        ...stats,
-        level: levelOf(stats.percentage),
-      });
+      const subject = list[0].subject;
+      push(
+        key === 'none' ? null : key,
+        subject?.code || '-',
+        key === 'none' ? 'General attendance (no subject recorded)' : subject?.name || 'Other subject',
+        '-',
+        list
+      );
     }
 
     res.status(200).json({
       success: true,
-      student: { _id: student._id, studentId: student.studentId, name: studentName(student) },
+      student: {
+        _id: student._id,
+        studentId: student.studentId,
+        rollNumber: student.rollNumber || '',
+        section: typeof student.section === 'string' ? student.section : '',
+        name: studentName(student),
+      },
       class: cls ? { _id: cls._id, name: cls.name, code: cls.code, academicYear: cls.academicYear } : null,
+      academicYear: requestedYear,
+      academicYears: availableYears(currentYear, history),
+      overall: computeStats(records),
       courses,
-      overall: computeStats(records.filter((r) => !allowedSubjects || allowedSubjects.includes(idOf(r.subject)))),
-      profile: await Student.findById(student._id).select('rollNumber section').populate('section', 'name').lean(),
       formula: PERCENTAGE_FORMULA,
     });
   } catch (error) {
@@ -290,9 +351,19 @@ export const getSubjectSummary = async (req, res) => {
 };
 
 // ============================================
-// SUBJECT DETAIL (summary + every recorded lecture)
-// GET /api/attendance/details?studentId=&subjectId=&academicYear=&semester=
+// SUBJECT DETAIL (summary + lecture history)
+// GET /api/attendance/details?studentId=&subjectId=&academicYear=&status=&from=&to=&page=&limit=
+// Without `page`, every record is returned (older screens rely on that).
 // ============================================
+const dateRange = (req) => {
+  const from = str(req.query.from);
+  const to = str(req.query.to);
+  if ((from && !parseDay(from)) || (to && !parseDay(to))) return { error: 'Dates must be valid (YYYY-MM-DD)' };
+  if (from && to && from > to) return { error: 'The start date is after the end date' };
+  if (!from && !to) return { clause: {} };
+  return { clause: { date: { ...(from ? { $gte: parseDay(from) } : {}), ...(to ? { $lte: parseDay(to) } : {}) } } };
+};
+
 export const getSubjectDetails = async (req, res) => {
   try {
     const access = await resolveStudentAccess(req, str(req.query.studentId));
@@ -304,29 +375,39 @@ export const getSubjectDetails = async (req, res) => {
     if (allowedSubjects && !allowedSubjects.includes(subjectId)) {
       return fail(res, 403, 'You can only view attendance for subjects you teach');
     }
+    const status = str(req.query.status);
+    if (status && !ATTENDANCE_STATUSES.includes(status)) return fail(res, 400, 'Invalid status filter');
+    const range = dateRange(req);
+    if (range.error) return fail(res, 400, range.error);
 
-    const filter = { student: student._id, ...termFilter(str(req.query.academicYear), str(req.query.semester)) };
+    const cls = await loadStudentClass(student.class);
+    const filter = { student: student._id, ...termClause(req, student.class, cls?.academicYear), ...range.clause };
     if (subjectId === 'none') filter.subject = { $in: [null] };
     else if (subjectId) filter.subject = subjectId;
+    const rowFilter = status ? { ...filter, status } : filter;
 
-    const records = await Attendance.find(filter)
+    const page = req.query.page ? Math.max(parseInt(req.query.page, 10) || 1, 1) : 0;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 100);
+    let query = Attendance.find(rowFilter)
       .populate('subject', 'name code')
       .populate('markedBy', 'name')
-      .sort({ date: -1, 'period.number': 1 })
-      .lean();
+      .sort({ date: -1, 'period.number': 1 });
+    if (page) query = query.skip((page - 1) * limit).limit(limit);
 
-    const cls = await Class.findById(student.class)
-      .select('subjects')
-      .populate('subjects.subject', 'name code')
-      .populate({ path: 'subjects.teacher', select: 'teacherId', populate: { path: 'user', select: 'name' } })
-      .lean();
+    const [records, totals, total] = await Promise.all([
+      query.lean(),
+      Attendance.find(filter).select('status').lean(),
+      Attendance.countDocuments(rowFilter),
+    ]);
+
     const entry = (cls?.subjects || []).find((e) => idOf(e.subject) === subjectId);
     const courseSubject = entry?.subject || records[0]?.subject;
+    const offset = page ? (page - 1) * limit : 0;
 
     const rows = records.map((r, i) => {
       const d = new Date(r.date);
       return {
-        srNo: i + 1,
+        srNo: offset + i + 1,
         _id: r._id,
         studentId: student.studentId,
         studentName: studentName(student),
@@ -346,14 +427,16 @@ export const getSubjectDetails = async (req, res) => {
     res.status(200).json({
       success: true,
       student: { _id: student._id, studentId: student.studentId, name: studentName(student) },
+      class: cls ? { name: cls.name, academicYear: str(req.query.academicYear) || cls.academicYear } : null,
       course: {
         subjectId: subjectId || null,
         code: courseSubject?.code || '',
         title: courseSubject?.name || '',
         teacher: entry?.teacher?.user?.name || '',
       },
-      statistics: { ...computeStats(records) },
+      statistics: { ...computeStats(totals) },
       records: rows,
+      pagination: { page: page || 1, limit: page ? limit : total, total, totalPages: page ? Math.max(Math.ceil(total / limit), 1) : 1 },
       formula: PERCENTAGE_FORMULA,
     });
   } catch (error) {
@@ -362,33 +445,30 @@ export const getSubjectDetails = async (req, res) => {
 };
 
 // ============================================
-// TEACHER: assigned class + subject pairs (and timetable periods)
+// CLASS + SUBJECT ASSIGNMENTS
 // GET /api/attendance/my-sessions
+// Teachers get their own pairs; admins get every active pair.
 // ============================================
 export const getMySessions = async (req, res) => {
   try {
-    const isAdmin = ['admin', 'superadmin'].includes(req.user.role);
-    const teacher = isAdmin ? null : await getTeacher(req);
-    if (!isAdmin && !teacher) return fail(res, 404, 'Teacher profile not found. Please contact administrator.');
-    const own = (e) => isAdmin || idOf(e.teacher) === String(teacher._id);
+    let teacher = null;
+    if (req.user.role === 'teacher') {
+      teacher = await getTeacher(req);
+      if (!teacher) return fail(res, 404, 'Teacher profile not found. Please contact administrator.');
+    }
 
-    const classes = await Class.find(isAdmin ? { status: { $nin: ['archived', 'inactive'] } } : { 'subjects.teacher': teacher._id, status: { $ne: 'archived' } })
-      .populate({ path: 'subjects.teacher', select: 'user', populate: { path: 'user', select: 'name' } })
+    const classes = await Class.find({ ...ACTIVE_CLASS, ...(teacher ? { 'subjects.teacher': teacher._id } : {}) })
       .select('name code academicYear subjects')
-      .populate('subjects.subject', 'name code')
+      .populate('subjects.subject', 'name code isActive')
+      .populate({ path: 'subjects.teacher', select: 'teacherId', populate: { path: 'user', select: 'name' } })
       .sort({ name: 1 })
       .lean();
-
-    const counts = await Student.aggregate([
-      { $match: { class: { $in: classes.map((c) => c._id) }, status: 'active' } },
-      { $group: { _id: '$class', n: { $sum: 1 } } },
-    ]);
-    const countMap = new Map(counts.map((c) => [String(c._id), c.n]));
 
     const assignments = [];
     classes.forEach((c) => {
       (c.subjects || [])
-        .filter((e) => e.subject && own(e))
+        .filter((e) => e.subject && e.subject.isActive !== false)
+        .filter((e) => !teacher || idOf(e.teacher) === String(teacher._id))
         .forEach((e) =>
           assignments.push({
             classId: String(c._id),
@@ -398,37 +478,58 @@ export const getMySessions = async (req, res) => {
             subjectId: idOf(e.subject),
             subjectName: e.subject.name,
             subjectCode: e.subject.code || '',
-            teacherName: e.teacher?.user?.name || 'Not assigned',
-            studentCount: countMap.get(String(c._id)) || 0,
+            teacherId: idOf(e.teacher),
+            teacherName: e.teacher?.user?.name || '',
           })
         );
     });
 
-    const timetables = await Timetable.find(isAdmin ? { isActive: true } : { 'periods.teacher': teacher._id, isActive: true })
-      .select('class day periods semester academicYear')
-      .lean();
-    const periods = [];
-    timetables.forEach((t) =>
-      (t.periods || [])
-        .filter(own)
-        .forEach((p) =>
-          periods.push({
-            classId: idOf(t.class),
-            subjectId: idOf(p.subject),
-            day: t.day,
-            periodNumber: p.periodNumber,
-            startTime: p.startTime,
-            endTime: p.endTime,
-            room: p.room || '',
-            semester: t.semester,
-            academicYear: t.academicYear,
-          })
-        )
-    );
-
-    res.status(200).json({ success: true, assignments, periods });
+    res.status(200).json({ success: true, assignments, today: schoolToday() });
   } catch (error) {
     serverError(res, 'Get my sessions error', error);
+  }
+};
+
+// ============================================
+// LECTURES AVAILABLE ON A DATE
+// GET /api/attendance/lectures?classId=&subjectId=&date=
+// ============================================
+export const getLectures = async (req, res) => {
+  try {
+    const classId = str(req.query.classId);
+    const subjectId = str(req.query.subjectId);
+    if (!isId(classId) || !isId(subjectId)) return fail(res, 400, 'Class and subject are required');
+    const day = parseDay(str(req.query.date));
+    if (!day) return fail(res, 400, 'A valid date is required');
+    if (isFutureDay(day)) return fail(res, 400, 'Attendance cannot be marked for a future date');
+
+    const auth = await canManageSubject(req, classId, subjectId);
+    if (!auth.ok && req.user.role !== 'coordinator') return fail(res, 403, 'You are not assigned to this class and subject');
+    const cls = await Class.findById(classId).select('academicYear').lean();
+    if (!cls) return fail(res, 404, 'Class not found');
+
+    const [timetabled, saved] = await Promise.all([
+      timetableLectures({ classId, subjectId, day, teacherId: auth.teacher?._id, academicYear: cls.academicYear }),
+      Attendance.find({ class: classId, subject: subjectId, date: day }).select('period').lean(),
+    ]);
+    const manualAllowed = isAdmin(req) || (req.user.role === 'teacher' && teacherManualAllowed());
+
+    const lectures = timetabled.map((l) => ({
+      ...l,
+      timetabled: true,
+      recorded: saved.some((r) => r.period?.number === l.number),
+    }));
+    // Saved sessions stay reachable even if the timetable changed afterwards
+    saved.forEach((r) => {
+      const number = r.period?.number ?? null;
+      if (!lectures.some((l) => l.number === number)) {
+        lectures.push({ number, startTime: r.period?.startTime || '', endTime: r.period?.endTime || '', timetabled: false, recorded: true });
+      }
+    });
+
+    res.status(200).json({ success: true, lectures, manualAllowed });
+  } catch (error) {
+    serverError(res, 'Get lectures error', error);
   }
 };
 
@@ -447,8 +548,10 @@ export const getRoster = async (req, res) => {
       return fail(res, 403, 'You are not assigned to this class and subject');
     }
 
-    const day = toDay(str(req.query.date)) || toDay(new Date());
+    const day = parseDay(str(req.query.date) || schoolToday());
+    if (!day) return fail(res, 400, 'A valid date is required');
     const periodNumber = req.query.periodNumber ? Number(req.query.periodNumber) : null;
+    if (periodNumber !== null && !Number.isInteger(periodNumber)) return fail(res, 400, 'Invalid period number');
 
     const [cls, students, existing] = await Promise.all([
       Class.findById(classId).select('name code academicYear subjects').populate('subjects.subject', 'name code').lean(),
@@ -457,7 +560,10 @@ export const getRoster = async (req, res) => {
         .populate('user', 'name avatar')
         .sort({ rollNumber: 1 })
         .lean(),
-      Attendance.find({ class: classId, subject: subjectId, date: day, 'period.number': periodNumber }).lean(),
+      Attendance.find({ class: classId, subject: subjectId, date: day, 'period.number': periodNumber })
+        .populate('markedBy', 'name')
+        .populate('lastModifiedBy', 'name')
+        .lean(),
     ]);
     if (!cls) return fail(res, 404, 'Class not found');
     if (!(cls.subjects || []).some((e) => idOf(e.subject) === subjectId)) {
@@ -481,12 +587,14 @@ export const getRoster = async (req, res) => {
     });
 
     const subj = (cls.subjects || []).find((e) => idOf(e.subject) === subjectId)?.subject;
+    const last = [...existing].sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0];
     res.status(200).json({
       success: true,
       class: { _id: cls._id, name: cls.name, code: cls.code, academicYear: cls.academicYear },
       subject: subj ? { _id: subj._id, name: subj.name, code: subj.code } : null,
       date: day,
       roster,
+      saved: last ? { by: last.lastModifiedBy?.name || last.markedBy?.name || '', at: last.updatedAt } : null,
       counts: {
         total: roster.length,
         marked: roster.filter((r) => r.status).length,
@@ -495,6 +603,20 @@ export const getRoster = async (req, res) => {
     });
   } catch (error) {
     serverError(res, 'Get roster error', error);
+  }
+};
+
+/** All or nothing where MongoDB supports transactions (replica set / Atlas). */
+const writeAtomically = async (work) => {
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(() => work(session));
+  } catch (error) {
+    const unsupported = error?.code === 20 || /Transaction numbers are only allowed/i.test(error?.message || '');
+    if (!unsupported) throw error;
+    await work(null);
+  } finally {
+    await session.endSession();
   }
 };
 
@@ -510,43 +632,59 @@ export const markSession = async (req, res) => {
     if (!isId(classId)) return fail(res, 400, 'Please select a class');
     if (!isId(subjectId)) return fail(res, 400, 'Please select a subject');
 
-    const day = toDay(b.date);
+    const day = parseDay(str(b.date).slice(0, 10));
     if (!day) return fail(res, 400, 'A valid date is required');
-    const today = new Date().toLocaleDateString('en-CA', { timeZone: process.env.SCHOOL_TZ || 'Asia/Karachi' });
-    if (day.toISOString().slice(0, 10) > today) {
-      return fail(res, 400, 'Attendance cannot be marked for a future date');
-    }
+    if (isFutureDay(day)) return fail(res, 400, 'Attendance cannot be marked for a future date');
 
     const auth = await canManageSubject(req, classId, subjectId);
     if (!auth.ok) return fail(res, 403, 'You are not authorized to mark attendance for this class and subject');
 
-    const cls = await Class.findById(classId).select('name academicYear subjects').lean();
+    const cls = await Class.findById(classId).select('name academicYear subjects status isActive').lean();
     if (!cls) return fail(res, 404, 'Class not found');
     if (!(cls.subjects || []).some((e) => idOf(e.subject) === subjectId)) {
       return fail(res, 400, 'This subject is not offered in the selected class');
     }
-
-    // Period / session
-    let period = {};
-    if (b.period && (b.period.number || b.period.startTime || b.period.endTime)) {
-      const number = b.period.number ? Number(b.period.number) : undefined;
-      if (number !== undefined && (!Number.isInteger(number) || number < 1 || number > 20)) {
-        return fail(res, 400, 'Invalid period number');
-      }
-      for (const key of ['startTime', 'endTime']) {
-        if (b.period[key] && !TIME_RE.test(b.period[key])) return fail(res, 400, 'Times must be in HH:MM format');
-      }
-      period = { number, startTime: b.period.startTime || undefined, endTime: b.period.endTime || undefined };
+    if (b.academicYear && yearStart(b.academicYear) !== yearStart(cls.academicYear)) {
+      return fail(res, 400, `Academic year mismatch: ${cls.name} belongs to ${cls.academicYear}`);
     }
 
-    // A teacher may only record their own timetabled lecture
-    if (auth.teacher) {
-      const weekday = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][day.getUTCDay()];
-      const tables = await Timetable.find({ class: classId, day: weekday, isActive: true }).select('periods').lean();
-      const lectures = tables.flatMap((t) => t.periods || []).filter((p) => idOf(p.subject) === subjectId);
-      if (lectures.length && !lectures.some((p) => p.periodNumber === period.number && idOf(p.teacher) === String(auth.teacher._id))) {
-        return fail(res, 403, 'Select one of your own timetabled lectures');
+    // ---- Lecture: times come from the timetable or the saved session, not the browser
+    const given = b.period || {};
+    const number = given.number ? Number(given.number) : undefined;
+    if (number !== undefined && (!Number.isInteger(number) || number < 1 || number > 20)) {
+      return fail(res, 400, 'Invalid period number');
+    }
+    const lectureQuery = { classId, subjectId, day, academicYear: cls.academicYear };
+    const mine = await timetableLectures({ ...lectureQuery, teacherId: auth.teacher?._id });
+    const slot = mine.find((l) => l.number === number);
+    const sessionRecords = await Attendance.find({ class: classId, subject: subjectId, date: day, 'period.number': number ?? null })
+      .select('period markedBy')
+      .lean();
+    const ownSaved =
+      sessionRecords.length > 0 && (isAdmin(req) || sessionRecords.some((r) => idOf(r.markedBy) === String(req.user.id)));
+
+    let period = {};
+    if (slot) {
+      period = { number: slot.number, startTime: slot.startTime, endTime: slot.endTime };
+    } else if (ownSaved) {
+      const p = sessionRecords[0].period;
+      period = { number: p?.number, startTime: p?.startTime, endTime: p?.endTime };
+    } else if (isAdmin(req) || teacherManualAllowed()) {
+      for (const key of ['startTime', 'endTime']) {
+        if (given[key] && !TIME_RE.test(given[key])) return fail(res, 400, 'Times must be in HH:MM format');
       }
+      if (given.startTime && given.endTime && given.endTime <= given.startTime) {
+        return fail(res, 400, 'The lecture must end after it starts');
+      }
+      if (!isAdmin(req) && number !== undefined) {
+        const others = await timetableLectures({ classId, day, academicYear: cls.academicYear });
+        if (others.some((l) => l.number === number)) return fail(res, 403, 'That period is timetabled for another lecture');
+      }
+      period = { number, startTime: given.startTime || undefined, endTime: given.endTime || undefined };
+    } else {
+      return mine.length
+        ? fail(res, 400, 'Select one of your timetabled lectures')
+        : fail(res, 403, 'You have no timetabled lecture for this class and subject on this date');
     }
 
     const records = Array.isArray(b.records) ? b.records : [];
@@ -565,7 +703,7 @@ export const markSession = async (req, res) => {
 
     // Enrollment
     const enrolled = await Student.find({ _id: { $in: [...seen] }, class: classId })
-      .select('_id user')
+      .select('_id user status')
       .populate('user', 'name')
       .lean();
     if (enrolled.length !== seen.size) {
@@ -573,17 +711,9 @@ export const markSession = async (req, res) => {
     }
     const nameOf = new Map(enrolled.map((s) => [String(s._id), s.user?.name || 'Student']));
 
-    // Term
-    let semester = str(b.semester);
-    let academicYear = str(b.academicYear) || cls.academicYear || '';
-    if (!SEMESTER_KEYS.includes(semester)) {
-      const tt = await Timetable.findOne({ class: classId, isActive: true })
-        .select('semester academicYear')
-        .sort({ updatedAt: -1 })
-        .lean();
-      semester = tt?.semester || 'annual';
-      if (!b.academicYear && tt?.academicYear) academicYear = tt.academicYear;
-    }
+    // `semester` is still required by the schema; school records are always annual
+    const semester = 'annual';
+    const academicYear = cls.academicYear || '';
 
     const existing = await Attendance.find({
       class: classId,
@@ -593,6 +723,13 @@ export const markSession = async (req, res) => {
       student: { $in: [...seen] },
     });
     const existingMap = new Map(existing.map((r) => [String(r.student), r]));
+
+    const activeClass = !['archived', 'inactive'].includes(cls.status) && cls.isActive !== false;
+    const newIds = records.filter((r) => !existingMap.has(r.studentId)).map((r) => r.studentId);
+    if (newIds.length && !activeClass) return fail(res, 400, 'This class is no longer active');
+    if (enrolled.some((s) => newIds.includes(String(s._id)) && s.status && s.status !== 'active')) {
+      return fail(res, 400, 'Attendance can only be added for active students');
+    }
 
     const changes = [];
     const toCreate = [];
@@ -631,21 +768,21 @@ export const markSession = async (req, res) => {
       });
     }
 
-    if (toCreate.length) {
-      try {
-        await Attendance.insertMany(toCreate, { ordered: true });
-      } catch (e) {
-        if (e.code === 11000) {
-          return fail(res, 409, 'Attendance for this session was just recorded by someone else. Reload and try again.');
+    try {
+      await writeAtomically(async (session) => {
+        if (toCreate.length) await Attendance.insertMany(toCreate, { ordered: true, session });
+        for (const u of toUpdate) {
+          u.doc.status = u.status;
+          u.doc.reason = u.reason;
+          u.doc.lastModifiedBy = req.user.id;
+          await u.doc.save({ session });
         }
-        throw e;
+      });
+    } catch (e) {
+      if (e.code === 11000) {
+        return fail(res, 409, 'Attendance for this session was just recorded by someone else. Reload and try again.');
       }
-    }
-    for (const u of toUpdate) {
-      u.doc.status = u.status;
-      u.doc.reason = u.reason;
-      u.doc.lastModifiedBy = req.user.id;
-      await u.doc.save();
+      throw e;
     }
 
     res.status(200).json({
@@ -657,6 +794,49 @@ export const markSession = async (req, res) => {
     });
   } catch (error) {
     serverError(res, 'Mark session error', error);
+  }
+};
+
+const SESSION_PAGE = 20;
+const pageOf = (req, total) => {
+  const totalPages = Math.max(Math.ceil(total / SESSION_PAGE), 1);
+  return { page: Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), totalPages), totalPages };
+};
+const paginate = (list, req) => {
+  const { page } = pageOf(req, list.length);
+  return list.slice((page - 1) * SESSION_PAGE, page * SESSION_PAGE);
+};
+
+// ============================================
+// ADMIN STUDENT SEARCH (name, student ID or roll number)
+// GET /api/attendance/students?q=
+// ============================================
+export const searchStudents = async (req, res) => {
+  try {
+    const q = str(req.query.q);
+    if (q.length < 1) return res.status(200).json({ success: true, students: [] });
+    const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    const users = await User.find({ role: 'student', name: rx }).select('_id').limit(50).lean();
+    const students = await Student.find({
+      $or: [{ studentId: rx }, { rollNumber: rx }, { user: { $in: users.map((u) => u._id) } }],
+    })
+      .select('studentId rollNumber user class')
+      .populate('user', 'name')
+      .populate('class', 'name')
+      .limit(10)
+      .lean();
+    res.status(200).json({
+      success: true,
+      students: students.map((s) => ({
+        _id: s._id,
+        name: s.user?.name || 'Student',
+        studentId: s.studentId,
+        rollNumber: s.rollNumber,
+        className: s.class?.name || '',
+      })),
+    });
+  } catch (error) {
+    serverError(res, 'Attendance student search error', error);
   }
 };
 
@@ -675,19 +855,26 @@ export const getClassSubjectSummary = async (req, res) => {
       return fail(res, 403, 'You are not assigned to this class and subject');
     }
 
-    const filter = {
-      class: classId,
-      subject: subjectId,
-      ...termFilter(str(req.query.academicYear), str(req.query.semester)),
-    };
-    const [records, students] = await Promise.all([
-      Attendance.find(filter).select('student date period status').lean(),
+    const range = dateRange(req);
+    if (range.error) return fail(res, 400, range.error);
+    const cls = await Class.findById(classId)
+      .select('academicYear subjects')
+      .populate({ path: 'subjects.teacher', select: 'teacherId', populate: { path: 'user', select: 'name' } })
+      .lean();
+    if (!cls) return fail(res, 404, 'Class not found');
+
+    const filter = { class: classId, subject: subjectId, ...termClause(req, classId, cls.academicYear), ...range.clause };
+    const [records, students, history] = await Promise.all([
+      Attendance.find(filter).select('student date period status markedBy').populate('markedBy', 'name').lean(),
       Student.find({ class: classId, status: 'active' })
         .select('studentId rollNumber user')
         .populate('user', 'name')
         .sort({ rollNumber: 1 })
         .lean(),
+      Attendance.find({ class: classId, subject: subjectId }).select('academicYear semester').lean(),
     ]);
+    const teacherName =
+      (cls.subjects || []).find((e) => idOf(e.subject) === subjectId)?.teacher?.user?.name || 'Not assigned';
 
     const perStudent = new Map();
     const sessions = new Map();
@@ -702,6 +889,7 @@ export const getClassSubjectSummary = async (req, res) => {
           periodNumber: r.period?.number ?? null,
           startTime: r.period?.startTime || '',
           endTime: r.period?.endTime || '',
+          recordedBy: r.markedBy?.name || '',
           present: 0,
           absent: 0,
           late: 0,
@@ -725,12 +913,20 @@ export const getClassSubjectSummary = async (req, res) => {
           level: levelOf(stats.percentage),
         };
       }),
-      sessions: [...sessions.values()]
-        .map((s) => {
-          const marked = s.present + s.absent + s.late + s.excused + s.holiday;
-          return { ...s, marked, notMarked: Math.max(students.length - marked, 0) };
-        })
-        .sort((a, b) => new Date(b.date) - new Date(a.date)),
+      sessions: paginate(
+        [...sessions.values()]
+          .map((s) => {
+            const marked = s.present + s.absent + s.late + s.excused + s.holiday;
+            return { ...s, marked, notMarked: Math.max(students.length - marked, 0) };
+          })
+          .sort((a, b) => new Date(b.date) - new Date(a.date) || (a.periodNumber ?? 0) - (b.periodNumber ?? 0)),
+        req
+      ),
+      sessionPagination: { total: sessions.size, ...pageOf(req, sessions.size) },
+      teacher: teacherName,
+      enrolled: students.length,
+      academicYear: str(req.query.academicYear) || cls.academicYear,
+      academicYears: availableYears(cls.academicYear, history),
       totals: computeStats(records),
       formula: PERCENTAGE_FORMULA,
     });
@@ -778,13 +974,14 @@ export const getAttendance = async (req, res) => {
     if (req.user.role === 'teacher') {
       const teacher = await getTeacher(req);
       if (!teacher) return fail(res, 403, 'Teacher profile not found');
-      const ids = await teacherClassIds(teacher);
+      const { classIds: ids, clauses } = await teacherScope(teacher);
       if (classId) {
         if (!ids.includes(String(classId))) return fail(res, 403, 'This is not one of your classes');
         query.class = classId;
-      } else {
-        query.class = { $in: ids };
+      } else if (ids.length === 0) {
+        return res.status(200).json({ success: true, count: 0, attendance: [] });
       }
+      query.$or = clauses;
     } else if (classId) {
       if (!isId(String(classId))) return fail(res, 400, 'Invalid class');
       query.class = classId;
@@ -871,8 +1068,6 @@ export const updateAttendance = async (req, res) => {
 // Students without a record are returned with an empty `records` array and
 // `markStatus: 'not_marked'` - they are never reported as absent.
 // ============================================
-
-
 export const getClassAttendance = async (req, res) => {
   try {
     const { classId } = req.params;
@@ -882,10 +1077,12 @@ export const getClassAttendance = async (req, res) => {
     const classData = await Class.findById(classId);
     if (!classData) return fail(res, 404, 'Class not found.');
 
+    let teacherClauses = null;
     if (req.user.role === 'teacher') {
       const teacher = await getTeacher(req);
-      const ids = teacher ? await teacherClassIds(teacher) : [];
-      if (!ids.includes(classId)) return fail(res, 403, 'This is not one of your classes');
+      const scope = teacher ? await teacherScope(teacher) : { classIds: [], clauses: [] };
+      if (!scope.classIds.includes(classId)) return fail(res, 403, 'This is not one of your classes');
+      teacherClauses = scope.clauses;
     }
 
     let attendanceDate = toDay(new Date());
@@ -900,6 +1097,7 @@ export const getClassAttendance = async (req, res) => {
       .lean();
     const recordFilter = { class: classId, date: attendanceDate };
     if (subjectId && isId(subjectId)) recordFilter.subject = subjectId;
+    if (teacherClauses) recordFilter.$or = teacherClauses;
     const existing = await Attendance.find(recordFilter).populate('subject', 'name').lean();
 
     const grouped = {};

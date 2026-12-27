@@ -16,6 +16,8 @@ import {
   getRoster,
   markSession,
   getClassSubjectSummary,
+  getLectures,
+  searchStudents,
 } from '../controllers/attendanceController.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { validate, idParam } from '../middleware/validation.js';
@@ -40,7 +42,9 @@ router.get('/summary', authorize(...VIEWERS), getSubjectSummary);
 router.get('/details', authorize(...VIEWERS), getSubjectDetails);
 
 // Teacher / admin marking workflow
-router.get('/my-sessions', authorize('teacher', 'admin', 'superadmin'), getMySessions);
+router.get('/my-sessions', authorize('admin', 'superadmin', 'teacher'), getMySessions);
+router.get('/lectures', authorize('admin', 'superadmin', 'coordinator', 'teacher'), getLectures);
+router.get('/students', authorize('admin', 'superadmin', 'coordinator'), searchStudents);
 router.get('/roster', authorize('admin', 'superadmin', 'coordinator', 'teacher'), getRoster);
 router.get('/class-summary', authorize('admin', 'superadmin', 'coordinator', 'teacher'), getClassSubjectSummary);
 router.post('/session', authorize('admin', 'superadmin', 'teacher'), markSession);
@@ -66,12 +70,12 @@ router.get(
 // ============================================
 router
   .route('/')
-  .post(authorize('admin', 'superadmin'), markAttendance)
+  .post(authorize('admin', 'superadmin', 'teacher'), markAttendance)
   .get(authorize('admin', 'superadmin', 'coordinator', 'teacher'), getAttendance);
 
 router
   .route('/:id')
   .get(validate(idParam), authorize('admin', 'superadmin', 'teacher', 'student'), getAttendanceRecord)
-  .put(validate(idParam), authorize('admin', 'superadmin'), updateAttendance);
+  .put(validate(idParam), authorize('admin', 'superadmin', 'teacher'), updateAttendance);
 
 export default router;
