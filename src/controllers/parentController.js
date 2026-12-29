@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import Parent from '../models/Parent.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
@@ -118,13 +119,14 @@ export const createParent = async (req, res) => {
       });
     }
 
+    const tempPassword = password || crypto.randomBytes(9).toString('base64url');
     const user = await User.create({
       name,
       email,
-      password: password || 'parent123',
+      password: tempPassword,
       role: 'parent',
       phone: phone || '',
-      address: address || '',
+      address: address || {},
       isActive: true,
       isVerified: true,
     });
@@ -135,7 +137,7 @@ export const createParent = async (req, res) => {
       occupation: occupation || '',
       company: company || '',
       phone: phone || '',
-      address: address || '',
+      address: address || {},
       children: children || [],
     });
 
@@ -150,7 +152,7 @@ export const createParent = async (req, res) => {
       success: true,
       message: 'Parent created successfully',
       parent,
-      temporaryPassword: password || 'parent123',
+      temporaryPassword: password ? undefined : tempPassword,
     });
   } catch (error) {
     console.error('Create parent error:', error);
@@ -185,7 +187,13 @@ export const updateParent = async (req, res) => {
       });
     }
 
-    const { children, ...updateData } = req.body;
+    // Parents may edit contact details only; links and status are admin-only
+    const isAdmin = ['admin', 'superadmin'].includes(req.user.role);
+    if (!isAdmin) {
+      const allowed = ['name', 'phone', 'address', 'occupation', 'company'];
+      Object.keys(req.body).forEach((k) => allowed.includes(k) || delete req.body[k]);
+    }
+    const { children, user: _user, parentId: _parentId, ...updateData } = req.body;
 
     const updatedParent = await Parent.findByIdAndUpdate(
       req.params.id,
@@ -326,37 +334,37 @@ export const getParentDashboard = async (req, res) => {
 
     const childrenStats = await Promise.all(
       parent.children.map(async (child) => {
-        const attendance = await Attendance.find({ student: child._id });
-        const totalDays = attendance.length;
-        const presentDays = attendance.filter(
-          (a) => a.status === 'present'
-        ).length;
-        const attendancePercentage =
-          totalDays > 0 ? ((presentDays / totalDays) * 100).toFixed(2) : 0;
+        const [records, results, fees] = await Promise.all([
+          Attendance.find({ student: child._id }).select('status date'),
+          Result.find({ studentId: child._id, isPublished: true })
+            .populate('subjectId', 'name')
+            .sort({ createdAt: -1 }),
+          Fee.find({ student: child._id }),
+        ]);
 
-        const results = await Result.find({
-          student: child._id,
-          isPublished: true,
-        })
-          .populate('exam', 'name')
-          .sort({ createdAt: -1 })
-          .limit(5);
-
-        const fees = await Fee.find({ student: child._id });
-        const totalFees = fees.reduce((sum, f) => sum + f.amount, 0);
-        const paidFees = fees
-          .filter((f) => f.status === 'paid')
-          .reduce((sum, f) => sum + f.amount, 0);
-        const pendingFees = fees
-          .filter((f) => f.status === 'pending' || f.status === 'overdue')
-          .reduce((sum, f) => sum + (f.remainingAmount || f.amount), 0);
-
-        return {
-          child,
-          attendance: { totalDays, presentDays, attendancePercentage },
-          results: results,
-          fees: { totalFees, paidFees, pendingFees },
+        const counted = records.filter((r) => r.status !== 'holiday');
+        const count = (status) => counted.filter((r) => r.status === status).length;
+        const attendance = {
+          totalDays: counted.length,
+          presentDays: count('present'),
+          lateDays: count('late'),
+          absentDays: count('absent'),
+          leaveDays: count('excused'),
         };
+        attendance.attendancePercentage = counted.length
+          ? Number((((attendance.presentDays + attendance.lateDays) / counted.length) * 100).toFixed(1))
+          : null;
+
+        const totals = { totalFees: 0, paidFees: 0, pendingFees: 0 };
+        fees.filter((f) => f.status !== 'waived').forEach((f) => {
+          const paid = f.status === 'paid' ? f.amount : f.paidAmount || 0;
+          const due = f.status === 'paid' ? 0 : f.remainingAmount || Math.max(f.amount - paid, 0);
+          totals.totalFees += f.amount;
+          totals.paidFees += paid;
+          totals.pendingFees += due;
+        });
+
+        return { child, attendance, results, fees: totals };
       })
     );
 
@@ -463,14 +471,9 @@ export const getChildResults = async (req, res) => {
       });
     }
 
-    const results = await Result.find({
-      student: childId,
-      isPublished: true,
-    })
-      .populate('exam', 'name type')
-      .populate('class', 'name code')
-      .populate('marks.subject', 'name code')
-      .sort({ createdAt: -1 });
+    const results = await Result.find({ studentId: childId, isPublished: true })
+      .populate('subjectId', 'name code')
+      .sort({ examDate: -1, createdAt: -1 });
 
     res.status(200).json({
       success: true,

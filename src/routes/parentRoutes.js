@@ -14,12 +14,17 @@ import {
 import { protect, authorize } from '../middleware/auth.js';
 import { validate, idParam } from '../middleware/validation.js';
 
+import { listParents, manageParent } from '../controllers/parentAdminController.js';
+
 const router = express.Router();
 
 router.use(protect);
 
 // Parent dashboard
 router.get('/dashboard', authorize('parent'), getParentDashboard);
+
+router.get('/manage', authorize('admin', 'superadmin'), listParents);
+router.post('/:id/manage', validate(idParam), authorize('admin', 'superadmin'), manageParent);
 
 // Admin only routes
 router

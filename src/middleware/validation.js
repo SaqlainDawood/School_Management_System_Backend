@@ -43,7 +43,10 @@ export const userValidation = {
     body('role').optional().isIn(['superadmin', 'admin', 'coordinator', 'teacher', 'student', 'parent', 'examination']),
   ],
   login: [
-    body('email').isEmail().withMessage('Please provide a valid email'),
+    body('email')
+      .isString()
+      .custom((v) => /^\S+@\S+\.\S+$/.test(v.trim()) || /^PAR-\d{4}-\d{4,}$/i.test(v.trim()))
+      .withMessage('Enter a valid email or Parent ID'),
     body('password').notEmpty().withMessage('Password is required'),
   ],
   updateProfile: [

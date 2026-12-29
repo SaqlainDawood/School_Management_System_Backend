@@ -8,6 +8,7 @@ const parentSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    parentId: { type: String, unique: true, sparse: true, immutable: true },
     children: {
       type: [mongoose.Schema.Types.ObjectId],
       ref: 'Student',
@@ -52,6 +53,19 @@ const parentSchema = new mongoose.Schema(
 );
 
 parentSchema.index({ children: 1 });
+
+// Atomic counter per year, so simultaneous creations never share an ID
+parentSchema.pre('save', async function () {
+  if (this.parentId) return;
+  const year = new Date().getFullYear();
+  const r = await mongoose.connection.collection('counters').findOneAndUpdate(
+    { _id: `parent-${year}` },
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: 'after' }
+  );
+  const seq = r.seq ?? r.value.seq;
+  this.parentId = `PAR-${year}-${String(seq).padStart(4, '0')}`;
+});
 
 const Parent = mongoose.model('Parent', parentSchema);
 

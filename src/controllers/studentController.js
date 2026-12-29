@@ -11,6 +11,7 @@ import { uploadToCloudinary, deleteFromCloudinary } from '../config/cloudinary.j
 import { hasValidImageSignature } from '../config/multer.js';
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
+import { setupParentAccount } from '../utils/parentAccount.js';
 import Parent from '../models/Parent.js';
 import { parseBulkIds, runAtomic } from '../utils/bulkDelete.js';
 
@@ -617,6 +618,15 @@ export const enrollStudent = async (req, res) => {
       console.error('Welcome email failed for new student:', emailError.message);
     }
 
+    // Never fails the enrollment: problems are returned for the admin to see
+    let parentAccount = null;
+    try {
+      parentAccount = await setupParentAccount({ body: req.body, student, schoolId: user.schoolId });
+    } catch (parentError) {
+      console.error('Parent setup error:', parentError.message);
+      parentAccount = { error: 'Student was enrolled, but the parent account could not be set up.' };
+    }
+
     const populated = await Student.findById(student._id)
       .populate('user', 'name email avatar')
       .populate('class', 'name code');
@@ -624,6 +634,7 @@ export const enrollStudent = async (req, res) => {
     res.status(201).json({
       success: true,
       message: 'Student enrolled successfully',
+      parentAccount,
       student: populated,
       temporaryPassword: password,
       emailSent,

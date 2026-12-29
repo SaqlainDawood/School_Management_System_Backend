@@ -1,3 +1,4 @@
+import Parent from '../models/Parent.js';
 import User from '../models/User.js';
 import School from '../models/School.js';
 import jwt from 'jsonwebtoken';
@@ -77,6 +78,11 @@ export const register = async (req, res) => {
   try {
     const { name, email, password, role, schoolId, phone } = req.body;
 
+    // Public sign-up can never create privileged or parent accounts
+    if (role && role !== 'student') {
+      return res.status(403).json({ success: false, message: 'This role can only be created by an administrator' });
+    }
+
     const userExists = await User.findOne({ email });
     if (userExists) {
       return res.status(400).json({
@@ -136,7 +142,13 @@ export const login = async (req, res) => {
       });
     }
 
-    const user = await User.findOne({ email }).select('+password');
+    // The "email" field also accepts a Parent ID
+    let filter = { email: String(email).trim().toLowerCase() };
+    if (/^PAR-\d{4}-\d{4,}$/i.test(email.trim())) {
+      const parent = await Parent.findOne({ parentId: email.trim().toUpperCase() });
+      filter = { _id: parent?.user ?? null, role: 'parent' };
+    }
+    const user = await User.findOne(filter).select('+password');
     if (!user) {
       return res.status(401).json({
         success: false,
