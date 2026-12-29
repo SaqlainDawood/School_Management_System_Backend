@@ -121,7 +121,7 @@ const resultSchema = new mongoose.Schema(
 );
 
 // Pre-save middleware — calculate percentage, grade, and status
-resultSchema.pre('save', function (next) {
+resultSchema.pre('save', function () {
   if (this.totalMarks > 0) {
     this.percentage = (this.obtainedMarks / this.totalMarks) * 100;
   }
@@ -156,8 +156,6 @@ resultSchema.pre('save', function (next) {
   this.gpa = this.gradePoint;
   this.gradePointAverage = this.gradePoint;
   this.status = percentage >= 40 ? 'pass' : 'fail';
-
-  next();
 });
 
 resultSchema.index({ studentId: 1, examId: 1 });

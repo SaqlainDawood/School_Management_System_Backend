@@ -3,6 +3,7 @@ import Result from '../models/Result.js';
 import Student from '../models/Student.js';
 import Exam from '../models/Exam.js';
 import Subject from '../models/Subject.js';
+import Teacher from '../models/Teacher.js';
 
 // Helper function to calculate grade
 const calculateGrade = (percentage) => {
@@ -42,7 +43,7 @@ export const getStudentResults = async (req, res) => {
 
     console.log('Student ID:', studentId);
 
-    const results = await Result.find({ studentId: studentId })
+    const results = await Result.find({ studentId: studentId, isPublished: true })
       .populate('examId', 'name type date')
       .populate('subjectId', 'name code')
       .sort({ createdAt: -1 });
@@ -123,11 +124,13 @@ export const getResultById = async (req, res) => {
       });
     }
 
-    const studentId = req.user.studentId || req.user._id;
-    if (
-      result.studentId._id.toString() !== studentId.toString() &&
-      req.user.role !== 'admin'
-    ) {
+    let allowed = STAFF.includes(req.user.role);
+    if (req.user.role === 'teacher') allowed = await teaches(req.user, result.subjectId?._id);
+    if (req.user.role === 'student') {
+      const me = await Student.findOne({ user: req.user._id });
+      allowed = result.isPublished && String(me?._id) === String(result.studentId?._id);
+    }
+    if (!allowed) {
       return res.status(403).json({
         success: false,
         message: 'You are not authorized to view this result',
@@ -170,7 +173,7 @@ export const getSubjectPerformance = async (req, res) => {
       studentId = student._id;
     }
 
-    const results = await Result.find({ studentId: studentId });
+    const results = await Result.find({ studentId: studentId, isPublished: true });
 
     const subjectMap = {};
     results.forEach((result) => {
@@ -246,7 +249,7 @@ export const getSemesterPerformance = async (req, res) => {
       studentId = student._id;
     }
 
-    const results = await Result.find({ studentId: studentId });
+    const results = await Result.find({ studentId: studentId, isPublished: true });
 
     const semesterMap = {};
     results.forEach((result) => {
@@ -321,69 +324,76 @@ export const getSemesterPerformance = async (req, res) => {
 // @desc    Create new result (Admin/Teacher only)
 // @route   POST /api/results
 // @access  Private (Admin/Teacher)
+const STAFF = ['admin', 'superadmin', 'examination'];
+const FIELDS = ['studentId', 'examId', 'examName', 'examType', 'examDate', 'subjectId', 'subjectName', 'obtainedMarks', 'totalMarks', 'academicYear', 'remarks'];
+const pick = (body) => Object.fromEntries(FIELDS.filter((k) => body[k] !== undefined && body[k] !== '').map((k) => [k, body[k]]));
+const teaches = async (user, subjectId) =>
+  !!subjectId && !!(await Teacher.exists({ user: user._id, subjects: subjectId }));
+
+// Returns an error message, or null when the marks record is valid
+const checkMarks = async (r, user) => {
+  const got = Number(r.obtainedMarks), max = Number(r.totalMarks);
+  if (!Number.isFinite(got) || !Number.isFinite(max) || max < 1 || got < 0 || got > max)
+    return 'Marks must be between 0 and total marks';
+  const student = await Student.findById(r.studentId);
+  if (!student) return 'Student not found';
+  if (r.examId) {
+    const exam = await Exam.findById(r.examId);
+    if (!exam) return 'Exam not found';
+    if (String(student.class) !== String(exam.class) || (exam.section && String(student.section) !== String(exam.section)))
+      return 'Student is not in this exam class/section';
+    if (r.subjectId && !exam.subjects.some((x) => String(x) === String(r.subjectId)))
+      return 'Subject is not part of this exam';
+  }
+  if (user.role === 'teacher' && !(await teaches(user, r.subjectId)))
+    return 'You can only enter marks for your assigned subjects';
+  return null;
+};
+
+export const getAllResults = async (req, res) => {
+  try {
+    const query = {};
+    for (const k of ['examId', 'studentId', 'subjectId', 'academicYear'])
+      if (typeof req.query[k] === 'string' && req.query[k]) query[k] = req.query[k];
+    if (req.user.role === 'teacher') {
+      const t = await Teacher.findOne({ user: req.user._id });
+      query.$and = [{ subjectId: { $in: t?.subjects || [] } }];
+    }
+    const results = await Result.find(query)
+      .populate('studentId', 'name rollNumber studentId')
+      .populate('examId', 'name type')
+      .populate('subjectId', 'name code')
+      .sort({ createdAt: -1 });
+    res.json({ success: true, count: results.length, results });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to load results' });
+  }
+};
+
+export const publishResults = async (req, res) => {
+  try {
+    const { examId } = req.body;
+    if (typeof examId !== 'string' || !examId)
+      return res.status(400).json({ success: false, message: 'examId is required' });
+    const { modifiedCount } = await Result.updateMany({ examId }, { isPublished: true, updatedBy: req.user._id });
+    res.json({ success: true, message: `${modifiedCount} results published` });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to publish results' });
+  }
+};
+
 export const createResult = async (req, res) => {
   try {
-    const {
-      studentId,
-      examId,
-      examName,
-      examType,
-      examDate,
-      subjectId,
-      subjectName,
-      obtainedMarks,
-      totalMarks,
-      semester,
-      academicYear,
-      subjects,
-      remarks,
-    } = req.body;
-
-    if (!studentId || !obtainedMarks || !totalMarks) {
-      return res.status(400).json({
-        success: false,
-        message: 'Student ID, obtained marks, and total marks are required',
-      });
-    }
-
-    const student = await Student.findById(studentId);
-    if (!student) {
-      return res.status(404).json({
-        success: false,
-        message: 'Student not found',
-      });
-    }
-
-    const result = await Result.create({
-      studentId,
-      examId,
-      examName: examName || 'Exam',
-      examType: examType || 'Regular',
-      examDate: examDate || new Date(),
-      subjectId,
-      subjectName: subjectName || 'General',
-      obtainedMarks,
-      totalMarks,
-      semester: semester || 'Semester 1',
-      academicYear: academicYear || new Date().getFullYear().toString(),
-      subjects: subjects || [],
-      remarks: remarks || '',
-      createdBy: req.user._id,
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Result created successfully',
-      result,
-    });
+    const data = pick(req.body);
+    const problem = await checkMarks(data, req.user);
+    if (problem) return res.status(400).json({ success: false, message: problem });
+    if (data.examId && (await Result.exists({ studentId: data.studentId, examId: data.examId, subjectId: data.subjectId })))
+      return res.status(400).json({ success: false, message: 'Marks already entered for this student and subject' });
+    const [exam, subject] = await Promise.all([Exam.findById(data.examId), Subject.findById(data.subjectId)]);
+    const result = await Result.create({ examName: exam?.name || 'Exam', subjectName: subject?.name || 'General', academicYear: exam?.academicYear, ...data, createdBy: req.user._id });
+    res.status(201).json({ success: true, message: 'Result created successfully', result });
   } catch (error) {
-    console.error('Error in createResult:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error while creating result',
-      error:
-        process.env.NODE_ENV === 'development' ? error.message : undefined,
-    });
+    res.status(500).json({ success: false, message: 'Server error while creating result' });
   }
 };
 
@@ -393,39 +403,17 @@ export const createResult = async (req, res) => {
 export const updateResult = async (req, res) => {
   try {
     const result = await Result.findById(req.params.id);
-
-    if (!result) {
-      return res.status(404).json({
-        success: false,
-        message: 'Result not found',
-      });
-    }
-
-    const updatedResult = await Result.findByIdAndUpdate(
-      req.params.id,
-      {
-        ...req.body,
-        updatedBy: req.user._id,
-      },
-      {
-        new: true,
-        runValidators: true,
-      }
-    );
-
-    res.status(200).json({
-      success: true,
-      message: 'Result updated successfully',
-      result: updatedResult,
-    });
+    if (!result) return res.status(404).json({ success: false, message: 'Result not found' });
+    const teacher = req.user.role === 'teacher';
+    if (teacher && (result.isPublished || !(await teaches(req.user, result.subjectId))))
+      return res.status(403).json({ success: false, message: 'You cannot edit this result' });
+    result.set({ ...pick(req.body), updatedBy: req.user._id });
+    const problem = await checkMarks(result, req.user);
+    if (problem) return res.status(400).json({ success: false, message: problem });
+    await result.save(); // runs the grade calculation
+    res.json({ success: true, message: 'Result updated successfully', result });
   } catch (error) {
-    console.error('Error in updateResult:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error while updating result',
-      error:
-        process.env.NODE_ENV === 'development' ? error.message : undefined,
-    });
+    res.status(500).json({ success: false, message: 'Server error while updating result' });
   }
 };
 

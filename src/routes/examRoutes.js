@@ -23,6 +23,12 @@ router
     getExams
   );
 
+router.get(
+  '/schedule',
+  authorize('admin', 'superadmin', 'teacher', 'student'),
+  getExamSchedule
+);
+
 router
   .route('/:id')
   .get(
@@ -39,14 +45,8 @@ router.put(
 );
 
 router.get(
-  '/schedule',
-  authorize('admin', 'superadmin', 'teacher', 'student'),
-  getExamSchedule
-);
-
-router.get(
   '/:id/results',
-  authorize('admin', 'superadmin', 'teacher', 'student'),
+  authorize('admin', 'superadmin', 'examination'),
   getExamResults
 );
 

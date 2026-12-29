@@ -575,7 +575,7 @@ export const uploadQuestionPaper = handle(async (req, res) => {
     });
     res.status(201).json({ success: true, message: 'Question paper submitted for review' });
   } finally {
-    if (file?.tempFilePath) await fs.unlink(file.tempFilePath).catch(() => { });
+    if (file?.tempFilePath) await fs.unlink(file.tempFilePath).catch(() => {});
   }
 });
 
