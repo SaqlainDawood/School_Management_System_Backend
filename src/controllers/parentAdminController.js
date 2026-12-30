@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { setupParentAccount } from '../utils/parentAccount.js';
 import Parent from '../models/Parent.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
@@ -6,6 +7,31 @@ import User from '../models/User.js';
 const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const scope = (req) => (req.user.role === 'superadmin' ? {} : { schoolId: req.user.schoolId || null });
 const fail = (res, code, message) => res.status(code).json({ success: false, message });
+
+export const createForStudent = async (req, res) => {
+  try {
+    const { studentId, name, email, phone, relationship } = req.body;
+    const student = await Student.findOne({ studentId: String(studentId || '').trim() }).populate('user', 'schoolId');
+    const schoolId = student?.user?.schoolId;
+    if (!student || (req.user.role !== 'superadmin' && String(schoolId || '') !== String(req.user.schoolId || ''))) {
+      return fail(res, 404, 'Student not found');
+    }
+    if (student.parent && (await Parent.exists({ _id: student.parent }))) {
+      return fail(res, 409, 'This student is already linked to a parent');
+    }
+    const rel = ['father', 'mother'].includes(relationship) ? relationship : 'guardian';
+    const result = await setupParentAccount({
+      body: { createParentAccount: 'yes', portalGuardian: rel, [`${rel}Name`]: name, guardianEmail: email, guardianMobile: phone },
+      student,
+      schoolId,
+    });
+    if (result.error) return fail(res, 400, result.error);
+    res.status(201).json({ success: true, ...result });
+  } catch (error) {
+    console.error('Create parent for student error:', error);
+    fail(res, 500, 'The parent account could not be created');
+  }
+};
 
 export const listParents = async (req, res) => {
   try {

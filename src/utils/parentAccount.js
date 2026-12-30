@@ -30,7 +30,7 @@ export const setupParentAccount = async ({ body, student, schoolId }) => {
 
   if (!name) return { error: 'Guardian name is missing. No parent account was created.' };
   if (email && (await User.exists({ email }))) {
-    return { error: 'That guardian email already has an account. Enter the Parent ID to link it.' };
+    return { error: 'This email is already used by another account (student, teacher or parent), so no parent account was created. Leave it blank or use a different email. If it belongs to a parent, link by Parent ID instead.' };
   }
 
   const password = crypto.randomBytes(9).toString('base64url');
@@ -49,6 +49,6 @@ export const setupParentAccount = async ({ body, student, schoolId }) => {
       await Parent.deleteOne({ user: user._id });
       await User.deleteOne({ _id: user._id });
     }
-    return { error: 'Student was enrolled, but the parent account could not be created.' };
+    return { error: 'The parent account could not be created.' };
   }
 };

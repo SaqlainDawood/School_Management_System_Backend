@@ -14,7 +14,7 @@ import {
 import { protect, authorize } from '../middleware/auth.js';
 import { validate, idParam } from '../middleware/validation.js';
 
-import { listParents, manageParent } from '../controllers/parentAdminController.js';
+import { listParents, manageParent, createForStudent } from '../controllers/parentAdminController.js';
 
 const router = express.Router();
 
@@ -24,6 +24,7 @@ router.use(protect);
 router.get('/dashboard', authorize('parent'), getParentDashboard);
 
 router.get('/manage', authorize('admin', 'superadmin'), listParents);
+router.post('/for-student', authorize('admin', 'superadmin'), createForStudent);
 router.post('/:id/manage', validate(idParam), authorize('admin', 'superadmin'), manageParent);
 
 // Admin only routes
