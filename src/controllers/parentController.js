@@ -319,7 +319,7 @@ export const getParentDashboard = async (req, res) => {
     const parent = await Parent.findOne({ user: req.user.id }).populate({
       path: 'children',
       populate: [
-        { path: 'user', select: 'name email phone' },
+        { path: 'user', select: 'name email phone avatar address' },
         { path: 'class', select: 'name code' },
         { path: 'section', select: 'name' },
       ],
