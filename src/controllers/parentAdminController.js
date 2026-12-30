@@ -1,11 +1,13 @@
 import crypto from 'crypto';
-import { setupParentAccount } from '../utils/parentAccount.js';
+import { setupParentAccount, mailParent } from '../utils/parentAccount.js';
 import Parent from '../models/Parent.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
 
 const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const scope = (req) => (req.user.role === 'superadmin' ? {} : { schoolId: req.user.schoolId || null });
+// Accounts created without a school stay visible; only two different schools are kept apart
+const scope = (req) => (req.user.role === 'superadmin' || !req.user.schoolId ? {} : { schoolId: { $in: [req.user.schoolId, null] } });
+const otherSchool = (a, b) => Boolean(a && b && String(a) !== String(b));
 const fail = (res, code, message) => res.status(code).json({ success: false, message });
 
 export const createForStudent = async (req, res) => {
@@ -13,7 +15,7 @@ export const createForStudent = async (req, res) => {
     const { studentId, name, email, phone, relationship } = req.body;
     const student = await Student.findOne({ studentId: String(studentId || '').trim() }).populate('user', 'schoolId');
     const schoolId = student?.user?.schoolId;
-    if (!student || (req.user.role !== 'superadmin' && String(schoolId || '') !== String(req.user.schoolId || ''))) {
+    if (!student || (req.user.role !== 'superadmin' && otherSchool(schoolId, req.user.schoolId))) {
       return fail(res, 404, 'Student not found');
     }
     if (student.parent && (await Parent.exists({ _id: student.parent }))) {
@@ -74,10 +76,11 @@ export const manageParent = async (req, res) => {
       user.password = password;
       await user.save();
       await parent.save(); // older records receive their Parent ID here
-      return res.json({ success: true, temporaryPassword: password, parentId: parent.parentId });
+      const emailSent = await mailParent(user, password, parent.parentId);
+      return res.json({ success: true, temporaryPassword: password, parentId: parent.parentId, emailSent });
     } else if (action === 'link' || action === 'unlink') {
       const student = await Student.findOne({ studentId: String(studentId || '').trim() }).populate('user', 'schoolId');
-      if (!student || String(student.user?.schoolId || '') !== String(user.schoolId || '')) return fail(res, 404, 'Student not found');
+      if (!student || otherSchool(student.user?.schoolId, user.schoolId)) return fail(res, 404, 'Student not found');
       if (action === 'link') {
         if (student.parent && String(student.parent) !== String(parent._id)) return fail(res, 409, 'Unlink this student from the other parent first');
         await Parent.updateOne({ _id: parent._id }, { $addToSet: { children: student._id } });

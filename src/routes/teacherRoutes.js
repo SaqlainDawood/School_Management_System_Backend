@@ -26,10 +26,28 @@ import {
   resendTeacherInvite,
 } from '../controllers/teacherRegistrationController.js';
 
+import TeacherModel from '../models/Teacher.js';
+
 const router = express.Router();
 
 // All routes are protected
 router.use(protect);
+
+// The logged-in teacher's own record (salary and bank details are not sent)
+router.get('/me/profile', authorize('teacher'), async (req, res) => {
+  try {
+    const teacher = await TeacherModel.findOne({ user: req.user.id })
+      .select('-salary -bankInfo')
+      .populate('user', 'name email phone avatar address')
+      .populate('classes', 'name')
+      .populate('subjects', 'name');
+    if (!teacher) return res.status(404).json({ success: false, message: 'Teacher record not found' });
+    res.json({ success: true, teacher });
+  } catch (error) {
+    console.error('Own teacher profile error:', error);
+    res.status(500).json({ success: false, message: 'Could not load the profile' });
+  }
+});
 
 // ============================================
 // SPECIFIC ROUTES (must come before /:id)

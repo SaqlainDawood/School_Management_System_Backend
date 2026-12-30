@@ -1,7 +1,20 @@
 import crypto from 'crypto';
+import { sendWelcomeEmail } from './emailService.js';
 import User from '../models/User.js';
 import Parent from '../models/Parent.js';
 import Student from '../models/Student.js';
+
+// Sends login details when the parent gave a real email; a mail failure never blocks the account
+export const mailParent = async (user, password, parentId) => {
+  if (!user.email || user.email.endsWith('@noemail.invalid')) return false;
+  try {
+    await sendWelcomeEmail({ name: user.name, email: user.email, role: 'parent', parentId }, password);
+    return true;
+  } catch (error) {
+    console.error('Parent welcome email failed:', error.message);
+    return false;
+  }
+};
 
 const clean = (v) => String(v ?? '').trim();
 
@@ -42,7 +55,7 @@ export const setupParentAccount = async ({ body, student, schoolId }) => {
     });
     const parent = await Parent.create({ user: user._id, relationship, phone });
     await link(parent);
-    return { parentId: parent.parentId, temporaryPassword: password };
+    return { parentId: parent.parentId, temporaryPassword: password, emailSent: await mailParent(user, password, parent.parentId) };
   } catch (error) {
     console.error('Parent account setup failed:', error.message);
     if (user) {

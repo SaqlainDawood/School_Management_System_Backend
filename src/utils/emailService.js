@@ -144,9 +144,13 @@ export const sendWelcomeEmail = async (user, password = null) => {
     const email = escapeHtml(user.email);
     const role = escapeHtml(user.role || 'User');
 
-    const temporaryPassword = password
-        ? `<p><strong>Temporary Password:</strong> ${escapeHtml(password)}</p>`
+    const parentIdLine = user.parentId
+        ? `<p><strong>Parent ID:</strong> ${escapeHtml(user.parentId)} (you can sign in with this or your email)</p>`
         : '';
+
+    const temporaryPassword = parentIdLine + (password
+        ? `<p><strong>Temporary Password:</strong> ${escapeHtml(password)}</p>`
+        : '');
 
     const frontendUrl = (
         process.env.FRONTEND_URL || 'http://localhost:5173'
